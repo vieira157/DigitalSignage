@@ -1,24 +1,16 @@
 from __future__ import annotations
 
 import argparse
-import hashlib
 import json
 import os
-import shutil
 import subprocess
-import sys
-import time
 import urllib.parse
 import urllib.request
-import zipfile
 from pathlib import Path
 
 BASE_DIR = Path.home() / "DigitalSignagePlayer"
-BACKUP_DIR = BASE_DIR / "backups"
 PACKAGES_DIR = BASE_DIR / "packages"
-LOG_DIR = BASE_DIR / "logs"
-for d in (BACKUP_DIR, PACKAGES_DIR, LOG_DIR):
-    d.mkdir(parents=True, exist_ok=True)
+MAINTENANCE = Path("/usr/local/lib/digital-signage-player/player_release.py")
 
 
 def build_url(server_base: str, url: str) -> str:
@@ -54,68 +46,28 @@ def ack(args, status: str, progress: int, message: str, result: dict | None = No
 
 def download(args, destination: Path) -> None:
     url = build_url(args.server_base, args.url)
+    expected = urllib.parse.urlsplit(args.server_base)
+    actual = urllib.parse.urlsplit(url)
+    if (actual.scheme, actual.netloc) != (expected.scheme, expected.netloc):
+        raise ValueError("Release URL must belong to the configured server")
     headers = {"User-Agent": "DigitalSignageUpdater/1.0"}
     if args.device_token:
         headers["Authorization"] = f"Bearer {args.device_token}"
     req = urllib.request.Request(url, headers=headers, method="GET")
-    with urllib.request.urlopen(req, timeout=120) as resp, destination.open("wb") as fh:
+    class NoRedirect(urllib.request.HTTPRedirectHandler):
+        def redirect_request(self, req, fp, code, msg, headers, newurl):
+            raise ValueError("Release redirects are not allowed")
+    opener = urllib.request.build_opener(NoRedirect())
+    with opener.open(req, timeout=120) as resp, destination.open("wb") as fh:
+        total = 0
         while True:
             chunk = resp.read(1024 * 1024)
             if not chunk:
                 break
+            total += len(chunk)
+            if total > 64 * 1024 * 1024:
+                raise ValueError("Player package exceeds download limit")
             fh.write(chunk)
-
-
-def sha256_file(path: Path) -> str:
-    h = hashlib.sha256()
-    with path.open("rb") as fh:
-        for chunk in iter(lambda: fh.read(1024 * 1024), b""):
-            h.update(chunk)
-    return h.hexdigest()
-
-
-def find_payload_root(extract_dir: Path) -> Path:
-    if (extract_dir / "local_player.py").exists():
-        return extract_dir
-    for child in extract_dir.iterdir():
-        if child.is_dir() and (child / "local_player.py").exists():
-            return child
-    return extract_dir
-
-
-def copy_if_exists(src: Path, dst: Path) -> None:
-    if not src.exists():
-        return
-    dst.parent.mkdir(parents=True, exist_ok=True)
-    if src.is_dir():
-        if dst.exists():
-            shutil.rmtree(dst)
-        shutil.copytree(src, dst)
-    else:
-        shutil.copy2(src, dst)
-
-
-def restart_service() -> str:
-    # O updater é filho do player. Reiniciar o serviço imediatamente mataria
-    # o próprio updater antes do ACK final. Agenda o restart em uma unidade
-    # transitória separada do systemd do usuário.
-    unit = f"digital-signage-player-restart-{int(time.time())}"
-    cmd = [
-        "systemd-run", "--user",
-        f"--unit={unit}",
-        "--on-active=3s",
-        "/usr/bin/systemctl", "--user", "restart", "digital-signage-player.service",
-    ]
-    try:
-        result = subprocess.run(cmd, capture_output=True, text=True, timeout=15)
-        if result.returncode == 0:
-            return "Atualização concluída; reinício do player agendado em 3 segundos."
-    except Exception:
-        pass
-
-    # Fallback: o player continuará rodando a versão anterior até o próximo
-    # restart, mas os arquivos novos já estarão instalados.
-    return "Arquivos atualizados; não foi possível agendar o restart automático."
 
 
 def main() -> int:
@@ -126,77 +78,40 @@ def main() -> int:
     parser.add_argument("--command-id", default="")
     parser.add_argument("--url", required=True)
     parser.add_argument("--sha256", required=True)
-    parser.add_argument("--version", default="")
+    parser.add_argument("--version", required=True)
+    parser.add_argument("--server-version", required=True)
     args = parser.parse_args()
 
-    package = PACKAGES_DIR / f"release-{args.version or int(time.time())}.zip"
-    extract_dir = PACKAGES_DIR / f"extract-{int(time.time())}"
-    backup_dir = BACKUP_DIR / time.strftime("%Y%m%d-%H%M%S")
-
-    try:
-        ack(args, "running", 20, "Baixando pacote")
-        download(args, package)
-        ack(args, "running", 45, "Validando SHA-256")
-        digest = sha256_file(package)
-        if digest.lower() != args.sha256.lower():
-            raise RuntimeError(f"SHA-256 inválido: {digest}")
-
-        ack(args, "running", 60, "Extraindo pacote")
-        if extract_dir.exists():
-            shutil.rmtree(extract_dir)
-        extract_dir.mkdir(parents=True)
-        with zipfile.ZipFile(package, "r") as zf:
-            zf.extractall(extract_dir)
-        payload_root = find_payload_root(extract_dir)
-
-        ack(args, "running", 75, "Criando backup local")
-        backup_dir.mkdir(parents=True)
-        for name in ["local_player.py", "player_local.html", "player_updater.py", "network_watchdog.py", "scripts", "services"]:
-            src = BASE_DIR / name
-            if src.exists():
-                copy_if_exists(src, backup_dir / name)
-
-        ack(args, "running", 88, "Instalando arquivos")
-        for name in ["local_player.py", "player_local.html", "player_updater.py", "network_watchdog.py", "scripts", "services"]:
-            copy_if_exists(payload_root / name, BASE_DIR / name)
-
-        apply_helper = BASE_DIR / "scripts" / "apply_services.sh"
-        if apply_helper.exists():
-            try:
-                subprocess.run(["sudo", "-n", str(apply_helper)], timeout=30, check=False)
-            except Exception:
-                pass
-        try:
-            subprocess.run(["systemctl", "--user", "daemon-reload"], timeout=10, check=False)
-        except Exception:
-            pass
-
-        (BASE_DIR / "last_update.json").write_text(json.dumps({
-            "version": args.version,
-            "sha256": digest,
-            "updated_at": time.time(),
-            "backup_dir": str(backup_dir),
-        }, ensure_ascii=False, indent=2), encoding="utf-8")
-
-        message = restart_service()
-        ack(args, "done", 100, message, {"version": args.version, "backup_dir": str(backup_dir)})
-        return 0
-    except Exception as exc:
-        try:
-            if backup_dir.exists():
-                for name in ["local_player.py", "player_local.html", "player_updater.py", "network_watchdog.py", "scripts", "services"]:
-                    copy_if_exists(backup_dir / name, BASE_DIR / name)
-        except Exception as rollback_exc:
-            ack(args, "failed", 100, f"Falha: {exc}; rollback também falhou: {rollback_exc}")
-            return 1
-        ack(args, "failed", 100, f"Falha na atualização; rollback executado: {exc}")
+    # The caller launches this process in its own transient systemd unit.
+    # Restarting the player therefore cannot kill the transaction supervisor.
+    from player_release import unpack
+    import pwd
+    import tempfile
+    if not MAINTENANCE.is_file():
+        ack(args, "failed", 100, "Maintenance engine absent; administrative migration required")
         return 1
-    finally:
-        try:
-            if extract_dir.exists():
-                shutil.rmtree(extract_dir)
-        except Exception:
-            pass
+    PACKAGES_DIR.mkdir(parents=True, exist_ok=True)
+    try:
+        with tempfile.TemporaryDirectory(prefix="update-", dir=PACKAGES_DIR) as work:
+            package = Path(work) / "release.zip"
+            ack(args, "running", 20, "Baixando pacote")
+            download(args, package)
+            unpack(package, Path(work) / "validated", args.sha256, args.version)
+            ack(args, "running", 60, "Pacote validado; iniciando transação e verificação de saúde")
+            result = subprocess.run([
+                "sudo", "-n", str(MAINTENANCE), "deploy",
+                "--package", str(package), "--sha256", args.sha256,
+                "--version", args.version, "--user", pwd.getpwuid(os.getuid()).pw_name,
+                "--server-version", args.server_version,
+            ], capture_output=True, text=True, timeout=600)
+            if result.returncode:
+                raise RuntimeError((result.stderr or result.stdout)[-3000:])
+            ack(args, "done", 100, "Arquivos, serviços e saúde da versão validados", {"version": args.version})
+            return 0
+    except Exception as exc:
+        # A killed/timed-out supervisor is not evidence that rollback completed.
+        ack(args, "failed", 100, str(exc))
+        return 1
 
 
 if __name__ == "__main__":

@@ -7,6 +7,8 @@ CODE=""
 WIFI_SSID=""
 WIFI_PASS=""
 DISABLE_HW="1"
+TARGET_PLAYER_USER="${DS_PLAYER_USER:-}"
+ADOPT_LEGACY="0"
 
 usage() {
   cat <<'USAGE'
@@ -19,6 +21,8 @@ Opções adicionais:
   --wifi-ssid NOME       Configura/reforça Wi-Fi via NetworkManager, quando disponível.
   --wifi-pass SENHA      Evite usar em histórico; se omitida, o script pede de forma oculta.
   --enable-hw-video      Habilita decodificação de vídeo por hardware.
+  --adopt-legacy        Explicit administrative migration without a previous catalog.
+  --player-user USUARIO  Instala o player para outro usuário local (ex.: arvedi).
 USAGE
 }
 
@@ -30,6 +34,8 @@ while [[ $# -gt 0 ]]; do
     --wifi-ssid) WIFI_SSID="${2:-}"; shift 2 ;;
     --wifi-pass) WIFI_PASS="${2:-}"; shift 2 ;;
     --enable-hw-video) DISABLE_HW="0"; shift ;;
+    --adopt-legacy) ADOPT_LEGACY="1"; shift ;;
+    --player-user) TARGET_PLAYER_USER="${2:-}"; shift 2 ;;
     -h|--help) usage; exit 0 ;;
     *) echo "Opção desconhecida: $1" >&2; usage; exit 2 ;;
   esac
@@ -42,14 +48,44 @@ TV_ID="$(printf '%s' "$TV_ID" | tr '[:lower:]' '[:upper:]')"
 command -v python3 >/dev/null || { echo "python3 é obrigatório." >&2; exit 1; }
 command -v curl >/dev/null || { echo "curl é obrigatório." >&2; exit 1; }
 
-PLAYER_USER="$(id -un)"
-PLAYER_HOME="$HOME/DigitalSignagePlayer"
+PLAYER_USER="${TARGET_PLAYER_USER:-${SUDO_USER:-$(id -un)}}"
+if ! getent passwd "$PLAYER_USER" >/dev/null 2>&1; then
+  echo "Usuário local não existe: $PLAYER_USER" >&2
+  exit 1
+fi
+PLAYER_GROUP="$(id -gn "$PLAYER_USER" 2>/dev/null || echo "$PLAYER_USER")"
+USER_HOME="$(getent passwd "$PLAYER_USER" | cut -d: -f6)"
+[[ -n "$USER_HOME" ]] || { echo "Home não encontrado para $PLAYER_USER" >&2; exit 1; }
+PLAYER_HOME="$USER_HOME/DigitalSignagePlayer"
+
+as_root() {
+  if [[ "$(id -u)" -eq 0 ]]; then
+    "$@"
+  else
+    sudo "$@"
+  fi
+}
+if [[ -f "$PLAYER_HOME/local_player.py" || -f "$PLAYER_HOME/player.env" ]]; then
+  echo "Existing Player/configuration: no reprovisioning performed. Use player_release.py deploy --adopt-legacy with an approved local package to preserve the existing token." >&2
+  exit 1
+fi
+umask 077
 TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"' EXIT
 
 log(){ printf '\n[Digital Signage] %s\n' "$*"; }
 
-log "Provisionando $TV_ID em $SERVER"
+log "Provisionando $TV_ID em $SERVER para o usuário $PLAYER_USER"
+SERVER_HEALTH="$TMP/server-health.json"
+curl -fsS "$SERVER/health" -o "$SERVER_HEALTH"
+SERVER_VERSION=$(python3 - "$SERVER_HEALTH" <<'PYHEALTH'
+import json,sys
+p=json.load(open(sys.argv[1]))
+if p.get('status') != 'ok' or not p.get('app_version'):
+    raise SystemExit('Server health/version unavailable')
+print(p['app_version'])
+PYHEALTH
+)
 PROVISION_JSON="$TMP/provision.json"
 HTTP_CODE=$(curl -sS -o "$PROVISION_JSON" -w '%{http_code}' \
   -X POST "$SERVER/api/player/provision" \
@@ -93,8 +129,16 @@ case "$RELEASE_URL" in
 esac
 
 log "Baixando Player $VERSION"
+python3 - "$SERVER" "$DOWNLOAD_URL" <<'PYURL'
+import sys
+from urllib.parse import urlsplit
+a,b=map(urlsplit,sys.argv[1:])
+if (a.scheme,a.netloc)!=(b.scheme,b.netloc):
+    raise SystemExit('Release URL must belong to configured server')
+PYURL
+
 PACKAGE="$TMP/player.zip"
-curl -fL --retry 3 --retry-delay 2 \
+curl -f --retry 3 --retry-delay 2 \
   -H "Authorization: Bearer $TOKEN" \
   "$DOWNLOAD_URL" -o "$PACKAGE"
 
@@ -108,34 +152,20 @@ PY
 )
 [[ "${ACTUAL_SHA,,}" == "${SHA256,,}" ]] || { echo "SHA-256 inválido." >&2; exit 1; }
 
-EXTRACT="$TMP/extract"
-mkdir -p "$EXTRACT"
-python3 -m zipfile -e "$PACKAGE" "$EXTRACT"
-PAYLOAD=$(python3 - "$EXTRACT" <<'PY'
+# Read only the named engine after checking the archive hash.
+ENGINE="$TMP/player_release.py"
+python3 - "$PACKAGE" "$TMP" <<'PYENGINE'
 from pathlib import Path
-import sys
-root=Path(sys.argv[1])
-if (root/'local_player.py').exists(): print(root); raise SystemExit
-for p in root.rglob('local_player.py'):
-    print(p.parent); raise SystemExit
-raise SystemExit(1)
-PY
-)
+import sys, zipfile
+with zipfile.ZipFile(sys.argv[1]) as z:
+    for name in ('player_release.py', 'player_files.json'):
+        if z.namelist().count(name) != 1 or z.getinfo(name).file_size > 1024 * 1024:
+            raise SystemExit('Invalid release engine/catalog')
+        Path(sys.argv[2], name).write_bytes(z.read(name))
+PYENGINE
 
-mkdir -p "$PLAYER_HOME"
-if [[ -f "$PLAYER_HOME/local_player.py" ]]; then
-  BACKUP="$HOME/DigitalSignagePlayer_BKP_$(date +%Y%m%d_%H%M%S)"
-  mkdir -p "$BACKUP"
-  for n in local_player.py player_local.html player_updater.py network_watchdog.py player.env services scripts; do
-    [[ -e "$PLAYER_HOME/$n" ]] && cp -a "$PLAYER_HOME/$n" "$BACKUP/"
-  done
-  log "Backup de código criado em $BACKUP"
-fi
-cp -a "$PAYLOAD/." "$PLAYER_HOME/"
-chmod +x "$PLAYER_HOME/player_updater.py" "$PLAYER_HOME/network_watchdog.py" 2>/dev/null || true
-find "$PLAYER_HOME/scripts" -type f -name '*.sh' -exec chmod +x {} \; 2>/dev/null || true
-
-cat > "$PLAYER_HOME/player.env" <<ENV
+ENV_TMP="$TMP/player.env"
+cat > "$ENV_TMP" <<ENV
 DS_SERVER_BASE=$SERVER
 DS_TV_ID=$TV_ID
 DS_DEVICE_TOKEN=$TOKEN
@@ -146,43 +176,32 @@ DS_NETWORK_RECOVERY_AFTER_FAILURES=3
 DS_NETWORK_REBOOT_AFTER_FAILURES=15
 DS_NETWORK_REBOOT_COOLDOWN_SECONDS=3600
 ENV
-chmod 600 "$PLAYER_HOME/player.env"
+chmod 600 "$ENV_TMP"
+
+log "Installing validated release transaction"
+DEPLOY_ARGS=(deploy --package "$PACKAGE" --sha256 "$SHA256" --version "$VERSION"
+  --user "$PLAYER_USER" --server-version "$SERVER_VERSION" --env-file "$ENV_TMP")
+if [[ "$ADOPT_LEGACY" == "1" ]]; then
+  DEPLOY_ARGS+=(--adopt-legacy)
+fi
+as_root python3 "$ENGINE" "${DEPLOY_ARGS[@]}"
+log "Files, services and release health verified."
+log "Transaction backup: /var/backups/digital-signage-player"
 
 log "Configurando reconexão automática de rede"
 if command -v nmcli >/dev/null 2>&1; then
-  sudo -n nmcli networking on >/dev/null 2>&1 || sudo nmcli networking on || true
+  as_root nmcli networking on >/dev/null 2>&1 || true
   if [[ -n "$WIFI_SSID" ]]; then
     if [[ -z "$WIFI_PASS" ]]; then
       read -r -s -p "Senha do Wi-Fi $WIFI_SSID: " WIFI_PASS; echo
     fi
-    sudo nmcli device wifi connect "$WIFI_SSID" password "$WIFI_PASS" || true
+    as_root nmcli device wifi connect "$WIFI_SSID" password "$WIFI_PASS" || true
   fi
   ACTIVE_CONN=$(nmcli -t -f NAME,TYPE connection show --active 2>/dev/null | awk -F: '$2=="802-11-wireless" || $2=="wifi" {print $1; exit}')
   if [[ -n "$ACTIVE_CONN" ]]; then
-    sudo nmcli connection modify "$ACTIVE_CONN" connection.autoconnect yes connection.autoconnect-retries 0 || true
+    as_root nmcli connection modify "$ACTIVE_CONN" connection.autoconnect yes connection.autoconnect-retries 0 || true
   fi
 elif command -v wpa_cli >/dev/null 2>&1; then
   IFACE=$(ip route show default 2>/dev/null | awk '/default/ {for(i=1;i<=NF;i++) if($i=="dev") print $(i+1)}' | head -1)
-  [[ -n "$IFACE" ]] && sudo wpa_cli -i "$IFACE" reconnect >/dev/null 2>&1 || true
+  [[ -n "$IFACE" ]] && as_root wpa_cli -i "$IFACE" reconnect >/dev/null 2>&1 || true
 fi
-
-log "Instalando serviços e watchdog"
-# Permissões estritamente para manutenção automática do player.
-SUDOERS_TMP="$TMP/digital-signage-sudoers"
-cat > "$SUDOERS_TMP" <<SUDO
-$PLAYER_USER ALL=(root) NOPASSWD: /sbin/reboot, /usr/sbin/reboot, /usr/bin/systemctl reboot, $PLAYER_HOME/scripts/apply_services.sh
-SUDO
-sudo install -m 0440 "$SUDOERS_TMP" /etc/sudoers.d/digital-signage-player
-sudo DS_PLAYER_USER="$PLAYER_USER" DS_PLAYER_HOME="$PLAYER_HOME" "$PLAYER_HOME/scripts/apply_services.sh"
-
-sleep 5
-log "Validação local"
-if curl -fsS http://127.0.0.1:8765/health >/dev/null; then
-  curl -s http://127.0.0.1:8765/health | python3 -m json.tool || true
-else
-  echo "Player instalado, mas /health ainda não respondeu. Consulte:" >&2
-  echo "journalctl --user -u digital-signage-player.service -n 100 --no-pager" >&2
-  exit 1
-fi
-
-log "Instalação concluída. Token foi gravado automaticamente; o código de provisionamento já foi invalidado pelo servidor."

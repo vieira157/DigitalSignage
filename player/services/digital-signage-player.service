@@ -1,7 +1,7 @@
 [Unit]
 Description=Digital Signage Player
-After=network-online.target
-Wants=network-online.target
+Requires=digital-signage-player-recovery.service
+After=digital-signage-player-recovery.service
 
 [Service]
 Type=simple

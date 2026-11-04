@@ -22,7 +22,7 @@ from pathlib import Path
 # Foco: estabilidade no Raspberry Pi físico
 # ============================================================
 
-PLAYER_VERSION = "3.2.2-stability-preview"
+PLAYER_VERSION = "3.2.3-rc.1"
 
 SERVER_BASE = os.getenv("DS_SERVER_BASE", "").strip().rstrip("/")
 TV_ID = os.getenv("DS_TV_ID", "").strip().upper()
@@ -1405,8 +1405,15 @@ def execute_command(command: dict) -> None:
             sha256 = str(args.get("sha256") or "")
             if not url or not sha256:
                 raise RuntimeError("Release sem URL ou SHA-256")
+            with state_lock:
+                server_version = str(current_state.get("app_version") or "")
+            if not server_version:
+                raise RuntimeError("Versão do servidor ausente; sincronize antes de atualizar")
             ack_command(command_id, "running", 15, f"Iniciando atualização {version}")
-            subprocess.Popen([
+            subprocess.run([
+                "systemd-run", "--user", "--collect",
+                f"--unit=digital-signage-update-{command_id}",
+                "--property=Type=exec",
                 "python3",
                 str(UPDATER_SCRIPT),
                 "--server-base", SERVER_BASE,
@@ -1416,7 +1423,8 @@ def execute_command(command: dict) -> None:
                 "--url", url,
                 "--sha256", sha256,
                 "--version", version,
-            ], cwd=str(BASE_DIR))
+                "--server-version", server_version,
+            ], cwd=str(BASE_DIR), check=True, timeout=30)
         elif name == "restart_player":
             ack_command(command_id, "done", 100, "Player será reiniciado")
             time.sleep(0.8)

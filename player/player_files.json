@@ -1,0 +1,197 @@
+{
+  "schema": 1,
+  "files": [
+    {
+      "path": "local_player.py",
+      "required": true,
+      "mode": "0644",
+      "targets": [
+        "player"
+      ]
+    },
+    {
+      "path": "player_local.html",
+      "required": true,
+      "mode": "0644",
+      "targets": [
+        "player"
+      ]
+    },
+    {
+      "path": "player_updater.py",
+      "required": true,
+      "mode": "0755",
+      "targets": [
+        "player"
+      ]
+    },
+    {
+      "path": "stability_agent.py",
+      "required": true,
+      "mode": "0644",
+      "targets": [
+        "player"
+      ]
+    },
+    {
+      "path": "network_watchdog.py",
+      "required": true,
+      "mode": "0755",
+      "targets": [
+        "player",
+        "watchdog"
+      ]
+    },
+    {
+      "path": "player_release.py",
+      "required": true,
+      "mode": "0755",
+      "targets": [
+        "player",
+        "maintenance"
+      ]
+    },
+    {
+      "path": "player_files.json",
+      "required": true,
+      "mode": "0644",
+      "targets": [
+        "player",
+        "maintenance_catalog"
+      ]
+    },
+    {
+      "path": "manifest.json",
+      "required": true,
+      "mode": "0644",
+      "targets": [
+        "player"
+      ]
+    },
+    {
+      "path": "install_player.sh",
+      "required": true,
+      "mode": "0755",
+      "targets": [
+        "player"
+      ]
+    },
+    {
+      "path": "scripts/apply_services.sh",
+      "required": true,
+      "mode": "0755",
+      "targets": [
+        "player"
+      ]
+    },
+    {
+      "path": "services/digital-signage-player.service",
+      "required": true,
+      "mode": "0644",
+      "targets": [
+        "player",
+        "user_unit"
+      ]
+    },
+    {
+      "path": "services/digital-signage-network-watchdog.service",
+      "required": true,
+      "mode": "0644",
+      "targets": [
+        "player",
+        "system_unit"
+      ]
+    },
+    {
+      "path": "services/digital-signage-network-watchdog.timer",
+      "required": true,
+      "mode": "0644",
+      "targets": [
+        "player",
+        "system_timer"
+      ]
+    },
+    {
+      "path": "services/player.env.example",
+      "required": false,
+      "mode": "0644",
+      "targets": [
+        "player"
+      ]
+    },
+    {
+      "path": "README.md",
+      "required": false,
+      "mode": "0644",
+      "targets": [
+        "player"
+      ]
+    },
+    {
+      "path": "services/digital-signage-player-recovery.service",
+      "required": true,
+      "mode": "0644",
+      "targets": [
+        "player",
+        "user_unit"
+      ]
+    }
+  ],
+  "configuration": [
+    {
+      "path": "player.env",
+      "targets": [
+        "player",
+        "system_env"
+      ],
+      "mode": "0600"
+    }
+  ],
+  "units": [
+    {
+      "name": "digital-signage-player.service",
+      "scope": "user",
+      "enable": true,
+      "start": true
+    },
+    {
+      "name": "digital-signage-network-watchdog.service",
+      "scope": "system",
+      "enable": false,
+      "start": false
+    },
+    {
+      "name": "digital-signage-network-watchdog.timer",
+      "scope": "system",
+      "enable": true,
+      "start": true
+    },
+    {
+      "name": "digital-signage-player-recovery.service",
+      "scope": "user",
+      "enable": false,
+      "start": false
+    }
+  ],
+  "generated": [
+    {
+      "kind": "sudoers",
+      "target": "etc/sudoers.d/digital-signage-player",
+      "mode": "0440"
+    }
+  ],
+  "preserved": [
+    "player.env",
+    "state.json",
+    "stability_events.json",
+    "last_update.json",
+    "media/**",
+    "logs/**",
+    "cache/**",
+    "packages/**",
+    "backups/**",
+    "runtime/**",
+    "sessions/**",
+    "__pycache__/**"
+  ]
+}

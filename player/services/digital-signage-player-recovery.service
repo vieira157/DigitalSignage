@@ -1,0 +1,13 @@
+[Unit]
+Description=Digital Signage Player transaction recovery gate
+After=local-fs.target
+Before=digital-signage-player.service
+
+[Service]
+Type=oneshot
+WorkingDirectory=%h
+ExecStart=/usr/bin/sudo -n /usr/local/lib/digital-signage-player/player_release.py boot-recover --user %u
+TimeoutStartSec=180
+Restart=no
+StandardOutput=journal
+StandardError=journal
