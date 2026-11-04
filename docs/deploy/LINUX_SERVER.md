@@ -273,11 +273,19 @@ uma VM isolada com os mesmos caminhos para ensaio operacional completo.
 bash deploy/linux/update-server.sh --branch BRANCH_REVISADA --commit SHA_COMPLETO_40_HEX
 ```
 
-Recusa árvore suja e branch divergente; não usa reset, restore ou clean Git.
+Recusa árvore suja e, por padrão, branch divergente; não usa reset, restore ou clean Git.
+Uma transição administrativa excepcional exige `--allow-branch-switch`, mantendo
+branch solicitada, origin HTTPS e SHA exato da ponta remota. Origem, destino e SHA
+são registrados no journal operacional. O executor revisado deve ser preparado
+fora do checkout ativo quando o servidor ainda possui a versão antiga do helper.
+Ver [procedimento de atualização e adoção](ATUALIZACAO_E_ADOCAO_CONTROLADA.md).
 Origin deve ser HTTPS; não usa SSH. SHA solicitado deve ser exatamente o tip da
 branch obtida. Cria backup antes de buscar código, retomando o serviço durante
 a preparação. Prepara checkout isolado e venv próprio; valida dependências,
-Python, templates, scripts, unidade e testes em dados temporários.
+Python, templates, scripts, unidade e testes em dados temporários. Banco, mídia,
+releases, uploads temporários, credenciais, HOME, caches e lock de retenção ficam
+em uma raiz privada por execução. Sucesso remove essa raiz; falha preserva log
+privado e diagnóstico sem imprimir variáveis/credenciais no terminal.
 Mudança da unidade exige revisão/instalação específica, não troca silenciosa.
 Nunca executar código de commit não revisado: instalação e testes são operações
 administrativas.

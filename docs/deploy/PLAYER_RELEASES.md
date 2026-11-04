@@ -128,6 +128,13 @@ O motor confiável usado nesse exemplo deve vir da mesma revisão validada. Sem
 `--env-file`, preserva a configuração existente. Na instalação nova é necessário
 fornecer configuração, como faz o bootstrap.
 
+O procedimento completo para `arvedi`, identidade existente e seleção local da
+RC1 Lab está em [ATUALIZACAO_E_ADOCAO_CONTROLADA.md](ATUALIZACAO_E_ADOCAO_CONTROLADA.md).
+O helper administrativo revisado executa `systemd-analyze verify` nos dois escopos
+antes de habilitar/iniciar serviços. Ausência da ferramenta ou unit inválida
+impede a partida e provoca rollback. O bootstrap público continua recusando uma
+instalação existente. Não promover a RC1 para stable nem torná-la recomendação global.
+
 ## Atualização e autorização
 
 O Player inicia o updater em unidade transitória independente via
