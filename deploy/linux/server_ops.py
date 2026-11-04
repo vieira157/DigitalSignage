@@ -623,19 +623,68 @@ def static_checks(app, python):
     run("git", "-C", app, "diff", "--check")
 
 
-def update(commit, branch):
-    if not re.fullmatch(r"[a-fA-F0-9]{40}", commit or "") or not branch or branch.startswith("-"):
+@contextmanager
+def isolated_test_environment(parent=None):
+    """Private per-run paths; failed synthetic evidence is retained, never printed."""
+    parent = Path(parent or ("/tmp" if os.name == "posix" else tempfile.gettempdir())).resolve()
+    root = Path(tempfile.mkdtemp(prefix="signage-update-tests-", dir=parent))
+    os.chmod(root, 0o700)
+    env = {key: value for key, value in os.environ.items() if not key.startswith("DS_")}
+    for key in ("PYTEST_ADDOPTS", "PYTEST_PLUGINS", "PYTEST_DEBUG"):
+        env.pop(key, None)
+    directories = {name: root / name for name in ("media", "releases", "upload-tmp", "tmp", "home", "cache", "config", "state", "data", "runtime")}
+    for path in directories.values():
+        path.mkdir(mode=0o700)
+    env.update({
+        "DS_DB_FILE": str(root / "test.db"),
+        "DS_MEDIA_DIR": str(directories["media"]),
+        "DS_RELEASE_DIR": str(directories["releases"]),
+        "DS_UPLOAD_TEMP_DIR": str(directories["upload-tmp"]),
+        "DS_INITIAL_CREDENTIALS_FILE": str(root / "credentials.txt"),
+        "DS_INITIAL_ADMIN_PASSWORD": uuid.uuid4().hex,
+        "DS_COOKIE_SECURE": "0",
+        "DS_RETENTION_LOCK": str(directories["runtime"] / "retention.lock"),
+        "HOME": str(directories["home"]), "USERPROFILE": str(directories["home"]),
+        "LOCALAPPDATA": str(directories["data"]), "APPDATA": str(directories["data"]),
+        "XDG_CACHE_HOME": str(directories["cache"]), "XDG_CONFIG_HOME": str(directories["config"]),
+        "XDG_STATE_HOME": str(directories["state"]), "XDG_DATA_HOME": str(directories["data"]),
+        "XDG_RUNTIME_DIR": str(directories["runtime"]),
+        "TMPDIR": str(directories["tmp"]), "TMP": str(directories["tmp"]), "TEMP": str(directories["tmp"]),
+        "PYTHONDONTWRITEBYTECODE": "1", "PYTHONPYCACHEPREFIX": str(directories["cache"] / "python"),
+        "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1", "COVERAGE_FILE": str(root / ".coverage"),
+    })
+    try:
+        yield root, env
+    except BaseException as exc:
+        evidence = root / "failure.json"
+        evidence.write_text(json.dumps({"status": "failed", "error_type": type(exc).__name__}) + "\n")
+        os.chmod(evidence, 0o600)
+        print("Testes falharam; evidência sintética privada preservada em:", root)
+        raise
+    else:
+        if root.is_symlink() or root.resolve().parent != parent:
+            raise ValueError("Destino de limpeza dos testes inválido")
+        shutil.rmtree(root)
+
+
+def update(commit, branch, allow_branch_switch=False):
+    if not re.fullmatch(r"[a-fA-F0-9]{40}", commit or "") or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._/-]*", branch or ""):
         raise ValueError("Informe --commit SHA completo e --branch")
+    run("git", "check-ref-format", "--branch", branch, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     if output("git", "-C", APP, "status", "--porcelain", "--untracked-files=all"):
         raise ValueError("Árvore Git suja; preserve e revise as alterações antes de atualizar")
     current_branch = output("git", "-C", APP, "branch", "--show-current")
-    if current_branch and current_branch != branch:
+    if current_branch and current_branch != branch and not allow_branch_switch:
         raise ValueError("Branch atual difere da branch solicitada")
     previous = output("git", "-C", APP, "rev-parse", "HEAD")
     print(f"Estado anterior: branch={current_branch or '(detached)'} commit={previous}")
     remote = output("git", "-C", APP, "remote", "get-url", "origin")
     if not remote.startswith("https://"):
         raise ValueError("Atualização exige origin HTTPS; SSH não é usado")
+    transition = (f"update: previous_branch={current_branch or '(detached)'} previous_commit={previous} "
+                  f"requested_branch={branch} requested_commit={commit} allow_branch_switch={bool(allow_branch_switch)}")
+    run("logger", "--tag", "digital-signage-operations", "--", transition)
+    print(transition)
     require_service()
     with stopped():
         initial_backup = live_snapshot()
@@ -647,7 +696,7 @@ def update(commit, branch):
     old_venv = APP.parent / ("venv-before-" + tag)
     # Fetch into an isolated checkout; never reset or clean the running checkout.
     run("git", "clone", "--no-checkout", "--", remote, candidate)
-    run("git", "-C", candidate, "fetch", "origin", branch)
+    run("git", "-C", candidate, "fetch", "origin", "refs/heads/" + branch)
     if output("git", "-C", candidate, "rev-parse", "FETCH_HEAD").lower() != commit.lower():
         raise ValueError("Commit remoto difere do SHA esperado")
     run("git", "-C", candidate, "cat-file", "-e", commit + "^{commit}")
@@ -658,11 +707,12 @@ def update(commit, branch):
     run(python, "-m", "pip", "install", "-r", candidate / "requirements-dev.txt")
     run(python, "-m", "pip", "check")
     static_checks(candidate, python)
-    with tempfile.TemporaryDirectory(prefix="signage-update-tests-") as tmp:
-        env = dict(os.environ, DS_DB_FILE=tmp + "/test.db", DS_MEDIA_DIR=tmp + "/media",
-                   DS_RELEASE_DIR=tmp + "/releases", DS_INITIAL_ADMIN_PASSWORD=uuid.uuid4().hex,
-                   DS_INITIAL_CREDENTIALS_FILE=tmp + "/credentials.txt", PYTHONDONTWRITEBYTECODE="1")
-        run(python, "-m", "pytest", "-q", "-p", "no:cacheprovider", "tests", cwd=candidate, env=env)
+    with isolated_test_environment() as (test_root, env):
+        with (test_root / "pytest.log").open("w", encoding="utf-8") as log:
+            os.chmod(test_root / "pytest.log", 0o600)
+            run(python, "-m", "pytest", "-q", "-p", "no:cacheprovider",
+                "--basetemp", test_root / "pytest", "tests", cwd=candidate, env=env,
+                stdout=log, stderr=subprocess.STDOUT)
     (env_candidate / "requirements-resolved.txt").write_text(output(python, "-m", "pip", "freeze") + "\n")
     runtime_readable(candidate)
     runtime_readable(env_candidate)
@@ -713,7 +763,11 @@ def main():
     parser.add_argument("--confirm-restore", action="store_true")
     parser.add_argument("--commit")
     parser.add_argument("--branch")
+    parser.add_argument("--allow-branch-switch", action="store_true",
+                        help="Autoriza explicitamente a transição administrativa para --branch")
     args = parser.parse_args()
+    if args.allow_branch_switch and args.action != "update":
+        parser.error("--allow-branch-switch exige action update")
     if args.action == "verify":
         if args.backup is None:
             parser.error("--backup obrigatório")
@@ -748,7 +802,7 @@ def main():
                 retain(BACKUPS, args.keep, protected=(result,))
                 print("Backup concluído:", result.name)
             elif args.action == "update":
-                update(args.commit, args.branch)
+                update(args.commit, args.branch, args.allow_branch_switch)
 
 
 if __name__ == "__main__":

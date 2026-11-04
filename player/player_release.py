@@ -773,6 +773,9 @@ def deployment(payload, layout, services, backup, env_source=None, adopt_legacy=
         for path, (source, mode, kind) in new.items():
             if source is not None and digest(path) != digest(source):
                 raise ValueError("Installed destination checksum mismatch: " + str(path))
+        validate_units = getattr(services, "validate_units", None)
+        if validate_units:
+            validate_units(layout, cat)
         save("awaiting_restart")
         services.checkpoint = point
         point("before_services")
@@ -877,6 +880,19 @@ class SystemServices:
 
     def validate_policy(self, path):
         subprocess.run(["visudo", "-cf", str(path)], check=True, capture_output=True, timeout=10)
+
+    def validate_units(self, layout, cat):
+        analyzer = shutil.which("systemd-analyze")
+        if not analyzer:
+            raise RuntimeError("systemd-analyze required before enabling the recovery dependency")
+        for scope in ("user", "system"):
+            paths = [str(layout.target(target, entry["path"])) for entry in cat["files"]
+                     for target in entry["targets"]
+                     if target in ({"user_unit"} if scope == "user" else {"system_unit", "system_timer"})]
+            prefix = (["runuser", "-u", self.user, "--", "env", f"XDG_RUNTIME_DIR=/run/user/{self.uid}",
+                       f"DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/{self.uid}/bus", analyzer, "--user"]
+                      if scope == "user" else [analyzer])
+            subprocess.run(prefix + ["verify", *paths], check=True, capture_output=True, text=True, timeout=45)
 
     def stop(self, units):
         for unit in reversed(units):
