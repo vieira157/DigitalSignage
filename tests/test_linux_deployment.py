@@ -42,7 +42,7 @@ def load(path, name):
 
 
 @pytest.fixture
-def ds(tmp_path, monkeypatch):
+def bootstrap(tmp_path, monkeypatch):
     code = tmp_path / "code"
     code.mkdir()
     shutil.copy2(ROOT / "app.py", code / "app.py")
@@ -53,13 +53,21 @@ def ds(tmp_path, monkeypatch):
         "DS_DB_FILE": str(data / "db.sqlite"),
         "DS_MEDIA_DIR": str(data / "nested/media"),
         "DS_RELEASE_DIR": str(data / "nested/releases"),
+        "DS_UPLOAD_TEMP_DIR": str(data / "upload-tmp"),
         "DS_INITIAL_CREDENTIALS_FILE": str(data / "credentials.txt"),
         "DS_INITIAL_ADMIN_USER": "testadmin",
         "DS_INITIAL_ADMIN_PASSWORD": "synthetic-password-123",
         "DS_COOKIE_SECURE": "0",
     }.items():
         monkeypatch.setenv(key, value)
-    return load(code / "app.py", "linux_test_app")
+    return SimpleNamespace(code=code, data=data, database=data / "db.sqlite",
+                           credentials=data / "credentials.txt",
+                           load=lambda: load(code / "app.py", "linux_test_app"))
+
+
+@pytest.fixture
+def ds(bootstrap):
+    return bootstrap.load()
 
 
 def test_health_readonly_public(ds, monkeypatch):
@@ -105,27 +113,135 @@ def test_existing_admin_preserved(ds, monkeypatch):
     assert not ds.CREDENTIALS_FILE.exists()
 
 
-def test_generated_credentials_exclusive(ds, monkeypatch):
-    conn = sqlite3.connect(":memory:")
-    conn.row_factory = sqlite3.Row
-    conn.execute("CREATE TABLE users(username,full_name,password_hash,role,is_active,must_change_password,created_at)")
+def test_generated_credentials_exclusive(bootstrap, monkeypatch):
     monkeypatch.delenv("DS_INITIAL_ADMIN_PASSWORD")
-    ds.ensure_initial_admin(conn)
+    opened = []
+    original_open = os.open
+    def record_open(path, flags, mode=0o777, **kwargs):
+        if Path(path) == bootstrap.credentials:
+            opened.append((flags, mode))
+        return original_open(path, flags, mode, **kwargs)
+    monkeypatch.setattr(os, "open", record_open)
+    assert not bootstrap.database.exists()
+    ds = bootstrap.load()
     original = ds.CREDENTIALS_FILE.read_bytes()
     assert b"Senha:" in original
+    assert len(opened) == 1
+    assert opened[0][0] & os.O_EXCL
+    assert opened[0][0] & os.O_CREAT
+    assert opened[0][1] == 0o600
     if os.name == "posix":
         assert ds.CREDENTIALS_FILE.stat().st_mode & 0o777 == 0o600
-    conn.execute("DELETE FROM users")
-    with pytest.raises(FileExistsError):
-        ds.ensure_initial_admin(conn)
-    assert ds.CREDENTIALS_FILE.read_bytes() == original
-    monkeypatch.setattr(ds, "CREDENTIALS_FILE", ds.BASE_DIR / "secret.txt")
-    with pytest.raises(RuntimeError, match="fora do código"):
-        ds.ensure_initial_admin(conn)
-    monkeypatch.setattr(ds, "DB_WAS_NEW", False)
-    with pytest.raises(RuntimeError, match="Banco existente"):
-        ds.ensure_initial_admin(conn)
+    with ds.get_db() as conn:
+        user = conn.execute("SELECT * FROM users").fetchone()
+        password = original.decode().split("Senha: ", 1)[1].splitlines()[0]
+        assert ds.verify_password(password, user["password_hash"])
+        assert user["must_change_password"] == 1
     conn.close()
+    ds.init_db()
+    assert ds.CREDENTIALS_FILE.read_bytes() == original
+    assert len(opened) == 1
+
+
+@pytest.mark.parametrize("kind", ["empty-file", "valid-no-schema", "schema-no-users", "corrupt"])
+def test_existing_database_rejected_without_modification(bootstrap, kind):
+    bootstrap.data.mkdir()
+    if kind == "empty-file":
+        bootstrap.database.touch()
+    elif kind == "corrupt":
+        bootstrap.database.write_bytes(b"corrupt synthetic SQLite database")
+    else:
+        with sqlite3.connect(bootstrap.database) as conn:
+            if kind == "schema-no-users":
+                conn.execute("CREATE TABLE users(id INTEGER PRIMARY KEY, username TEXT)")
+            else:
+                conn.execute("PRAGMA user_version=1")
+        conn.close()
+    before = bootstrap.database.read_bytes()
+    error = sqlite3.DatabaseError if kind == "corrupt" else RuntimeError
+    with pytest.raises(error):
+        bootstrap.load()
+    assert bootstrap.database.read_bytes() == before
+    assert not bootstrap.credentials.exists()
+
+
+def test_new_database_schema_bootstrapped_in_same_initialization(bootstrap, monkeypatch):
+    original_connect = sqlite3.connect
+    observations = []
+    class ObservedConnection(sqlite3.Connection):
+        def execute(self, sql, *args, **kwargs):
+            if sql == "SELECT COUNT(*) AS c FROM users":
+                observations.append((bootstrap.database.exists(),
+                                     super().execute(sql).fetchone()[0]))
+            return super().execute(sql, *args, **kwargs)
+    def connect(*args, **kwargs):
+        kwargs["factory"] = ObservedConnection
+        return original_connect(*args, **kwargs)
+    monkeypatch.setattr(sqlite3, "connect", connect)
+    assert not bootstrap.database.exists()
+    ds = bootstrap.load()
+    assert observations == [(True, 0)]  # Schema exists, but this import created it.
+    assert ds.DB_WAS_NEW is False
+    with ds.get_db() as conn:
+        assert conn.execute("SELECT COUNT(*) FROM users").fetchone()[0] == 1
+    conn.close()
+
+
+def test_two_imports_preserve_existing_administrator(bootstrap, monkeypatch):
+    first = bootstrap.load()
+    with first.get_db() as conn:
+        before = [tuple(row) for row in conn.execute("SELECT * FROM users")]
+    conn.close()
+    monkeypatch.setenv("DS_INITIAL_ADMIN_PASSWORD", "different-synthetic-password")
+    second = bootstrap.load()
+    assert second is not first
+    assert second.DB_WAS_NEW is False
+    with second.get_db() as conn:
+        assert [tuple(row) for row in conn.execute("SELECT * FROM users")] == before
+    conn.close()
+
+
+def test_two_initializations_never_rebootstrap_existing_empty_database(ds):
+    with ds.get_db() as conn:
+        before = [tuple(row) for row in conn.execute("SELECT * FROM users")]
+    conn.close()
+    ds.init_db()
+    with ds.get_db() as conn:
+        assert [tuple(row) for row in conn.execute("SELECT * FROM users")] == before
+        conn.execute("DELETE FROM users")
+    conn.close()
+    before_empty = ds.DB_FILE.read_bytes()
+    with pytest.raises(RuntimeError, match="Banco existente"):
+        ds.init_db()
+    assert ds.DB_FILE.read_bytes() == before_empty
+    assert not ds.CREDENTIALS_FILE.exists()
+
+
+def test_previous_credentials_never_overwritten(bootstrap, monkeypatch):
+    bootstrap.data.mkdir()
+    original = b"previous synthetic credentials\n"
+    bootstrap.credentials.write_bytes(original)
+    monkeypatch.delenv("DS_INITIAL_ADMIN_PASSWORD")
+    with pytest.raises(FileExistsError):
+        bootstrap.load()
+    assert bootstrap.credentials.read_bytes() == original
+    with sqlite3.connect(bootstrap.database) as conn:
+        # Failed initialization may roll back creation of the users table too.
+        if conn.execute("SELECT 1 FROM sqlite_master WHERE name='users'").fetchone():
+            assert conn.execute("SELECT COUNT(*) FROM users").fetchone()[0] == 0
+    conn.close()
+    with pytest.raises(RuntimeError, match="Banco existente"):
+        bootstrap.load()
+    assert bootstrap.credentials.read_bytes() == original
+
+
+def test_generated_credentials_rejected_inside_code(bootstrap, monkeypatch):
+    secret = bootstrap.code / "secret.txt"
+    monkeypatch.setenv("DS_INITIAL_CREDENTIALS_FILE", str(secret))
+    monkeypatch.delenv("DS_INITIAL_ADMIN_PASSWORD")
+    with pytest.raises(RuntimeError, match="fora do código"):
+        bootstrap.load()
+    assert not secret.exists()
 
 
 def test_http_proxy_cookie_and_audit(ds):

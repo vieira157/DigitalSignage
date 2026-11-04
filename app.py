@@ -765,6 +765,18 @@ def sync_packaged_releases(conn):
 def init_db():
     global DB_WAS_NEW
 
+    if not DB_WAS_NEW:
+        # Reject an existing empty/damaged database before any schema writes.
+        # A zero-byte file is existing data, not permission to bootstrap again.
+        with closing(sqlite3.connect(DB_FILE.as_uri() + "?mode=ro", uri=True, timeout=30)) as existing:
+            if existing.execute("PRAGMA quick_check").fetchall() != [("ok",)]:
+                raise sqlite3.DatabaseError("Banco existente corrompido: recuperação explícita necessária.")
+            has_users = existing.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='users'"
+            ).fetchone()
+            if not has_users or not existing.execute("SELECT COUNT(*) FROM users").fetchone()[0]:
+                raise RuntimeError("Banco existente sem usuários: recuperação administrativa explícita necessária.")
+
     conn = get_db()
 
     # TVs
