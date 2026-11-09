@@ -11,9 +11,34 @@
 <div class="flow"><div class="step"><b>1 · Servidor</b><strong>Gera este código temporário</strong></div><div class="step"><b>2 · Raspberry</b><strong>Executa o instalador abaixo</strong></div><div class="step"><b>3 · Automático</b><strong>Token + release + serviços + watchdog</strong></div></div>
 <div class="code">{{ code }}</div>
 <h3 style="margin:18px 0 7px">No Raspberry novo</h3>
+{% if installer_command %}
 <div class="cmd" id="installCommand">{{ installer_command }}</div>
-<button class="btn primary" type="button" style="margin-top:9px" onclick="navigator.clipboard.writeText(document.getElementById('installCommand').textContent);dsToast('Comando copiado.','success')">Copiar comando</button>
-<div class="explain"><div><b>Código de provisionamento</b><span class="muted">É temporário e serve só para autorizar a primeira instalação. Pode aparecer no comando porque deixa de valer depois do primeiro uso.</span></div><div><b>Device Token</b><span class="muted">É a credencial permanente e individual do Raspberry. O instalador recebe e grava automaticamente; você não precisa copiá-la.</span></div></div>
-<div class="notice" style="margin-top:14px"><strong>Pré-requisito:</strong> o Raspberry precisa conseguir alcançar {{ server_base }}. Em uma instalação nova, configure o Wi‑Fi no Raspberry Pi Imager; depois o watchdog mantém reconexão automática e tenta recuperar a rede se ela cair.</div>
+<button class="btn primary" type="button" style="margin-top:9px" onclick="copyInstallerCommand()">Copiar comando</button>
+<p>Execute no terminal do usuário gráfico destinado ao Player. Informe o código acima quando solicitado; a digitação será oculta.</p>
+{% if lab_http_enabled and server_base.startswith('http:') %}<p><strong>Instalação HTTP de laboratório:</strong> execute a partir da candidata transferida e verificada, com <code>DS_ENVIRONMENT=lab</code> configurado explicitamente no terminal e a chave pública confiável instalada pelo administrador. O comando usa o instalador local, não baixa código executável por HTTP. HTTP não cifra o tráfego; use somente a rede isolada.</p>{% else %}<p>O certificado HTTPS deve ser confiável nesse dispositivo.</p>{% endif %}
+{% else %}
+<div class="notice warning"><strong>Endereço de instalação não disponível.</strong> Configure DS_PLAYER_SERVER_BASE com o IP/nome e a porta do servidor alcançáveis pelo Raspberry, não com o endereço local do túnel SSH do navegador. Use HTTPS com certificado confiável ou habilite explicitamente o modo HTTP nos dois lados de um laboratório isolado. Sem essa configuração, nenhum comando HTTP será oferecido. Não desative a validação de certificado.</div>
+{% endif %}
+<div class="explain"><div><b>Código de provisionamento</b><span class="muted">É temporário. Informe somente no prompt do instalador; não inclua em comandos, histórico ou argumentos de processo.</span></div><div><b>Device Token</b><span class="muted">É a credencial permanente e individual do Raspberry. O instalador recebe e grava automaticamente; você não precisa copiá-la.</span></div></div>
+{% if server_base %}<div class="notice" style="margin-top:14px"><strong>Servidor acessível ao dispositivo:</strong> {{ server_base }}. Esse endereço é independente do túnel SSH usado para abrir o painel. Configure a rede do dispositivo antes de instalar.</div>{% endif %}
 </div></section>
+{% endblock %}
+{% block extra_script %}
+<script>
+async function copyInstallerCommand() {
+  const command = document.getElementById('installCommand');
+  try {
+    if (navigator.clipboard) {
+      await navigator.clipboard.writeText(command.textContent);
+      dsToast('Comando copiado.', 'success');
+      return;
+    }
+  } catch (_) {}
+  // Plain HTTP may not expose Clipboard API; keep the command usable.
+  const selection = window.getSelection(), range = document.createRange();
+  range.selectNodeContents(command);
+  selection.removeAllRanges(); selection.addRange(range);
+  dsToast('Comando selecionado. Copie com Ctrl+C.', 'success');
+}
+</script>
 {% endblock %}

@@ -22,6 +22,10 @@ import app as ds
 
 
 class TestClient(RawTestClient):
+    def __init__(self,*args,**kwargs):
+        kwargs.setdefault("base_url","https://testserver")
+        super().__init__(*args,**kwargs)
+
     def request(self, method, url, **kwargs):
         method = str(method).upper()
         if method == "POST" and url == "/login":

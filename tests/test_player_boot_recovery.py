@@ -218,7 +218,8 @@ def test_boot_service_adapter_never_starts_waiting_player(monkeypatch):
     calls = []
     def run(args, **kwargs):
         calls.append(args)
-        return SimpleNamespace(returncode=0, stdout="enabled" if "is-enabled" in args else "", stderr="")
+        output = "252" if "--property=Version" in args else "LoadState=loaded\nActiveState=inactive\nUnitFileState=enabled" if "show" in args else ""
+        return SimpleNamespace(returncode=0, stdout=output, stderr="")
     monkeypatch.setattr(engine.subprocess, "run", run)
     unit = {"scope": "user", "name": "digital-signage-player.service", "previous_enabled": "enabled", "previous_active": True}
     services.stop([unit])
@@ -231,8 +232,7 @@ def test_boot_service_adapter_never_starts_waiting_player(monkeypatch):
 @pytest.mark.parametrize("enabled,active,allowed", [("enabled", "inactive", False), ("disabled", "active", False), ("disabled", "inactive", True)])
 def test_first_gate_adoption_requires_old_service_offline(monkeypatch, enabled, active, allowed):
     services = engine.SystemServices("synthetic", 1234, "unused")
-    monkeypatch.setattr(services, "command", lambda scope, action, *args, **kwargs:
-                        SimpleNamespace(stdout=enabled if action == "is-enabled" else active))
+    monkeypatch.setattr(services, "unit_state", lambda scope, name: (enabled, active))
     if allowed:
         services.require_offline_migration()
     else:

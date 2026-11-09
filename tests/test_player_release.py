@@ -105,10 +105,11 @@ def installed(lab, tmp_path):
     (layout.player / "media").mkdir()
     (layout.player / "media/local.mp4").write_bytes(b"synthetic video")
     data = json.loads((source / "manifest.json").read_text())
+    previous_version = data["version"]
     data["version"] = "3.2.3-rc.2"
     (source / "manifest.json").write_text(json.dumps(data))
     p = source / "local_player.py"
-    p.write_text(p.read_text().replace('PLAYER_VERSION = "3.2.3-rc.1"', 'PLAYER_VERSION = "3.2.3-rc.2"'))
+    p.write_text(p.read_text().replace(f'PLAYER_VERSION = "{previous_version}"', 'PLAYER_VERSION = "3.2.3-rc.2"'))
     return source, env, layout, services
 
 
@@ -349,6 +350,10 @@ def test_real_service_adapter_restores_enablement_activity_and_linger(lab, monke
         calls.append(args)
         if "show-user" in args:
             return SimpleNamespace(returncode=0, stdout="no\n", stderr="")
+        if "--property=Version" in args:
+            return SimpleNamespace(returncode=0, stdout="252\n", stderr="")
+        if "--property=LoadState,ActiveState,UnitFileState" in args:
+            return SimpleNamespace(returncode=0, stdout="LoadState=loaded\nActiveState=inactive\nUnitFileState=disabled\n", stderr="")
         if "is-enabled" in args:
             return SimpleNamespace(returncode=1, stdout="disabled\n", stderr="")
         if "is-active" in args:
@@ -372,7 +377,8 @@ def test_health_requires_correct_version_and_multiple_observations(monkeypatch):
         def read(self, limit):
             version = next(versions)
             reads.append(version)
-            return json.dumps({"status": "ok", "player_version": version}).encode()
+            return json.dumps({"status": "ok", "player_version": version, "browser_running": True,
+                               "playback": {"reported_at": engine.time.time(), "browser_session": "synthetic"}}).encode()
     monkeypatch.setattr(engine.urllib.request, "build_opener", lambda *args: SimpleNamespace(open=lambda *a, **kw: Response()))
     monkeypatch.setattr(engine.time, "sleep", lambda seconds: None)
     engine.SystemServices("synthetic", 1234, "http://127.0.0.1:8765/health").health("new")

@@ -15,7 +15,7 @@ PNG = b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVQIHWP4z8D
 
 
 @pytest.fixture
-def ds(tmp_path, monkeypatch):
+def ds(tmp_path, monkeypatch, trusted_lab):
     code = tmp_path / "code"
     code.mkdir()
     shutil.copy2(ROOT / "app.py", code / "app.py")

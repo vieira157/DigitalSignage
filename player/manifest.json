@@ -1,10 +1,10 @@
 {
-  "version": "3.2.3-rc.1",
+  "version": "3.3.0-rc.4",
   "channel": "candidate",
   "status": "draft",
-  "min_server_version": "2.2.1",
+  "min_server_version": "2.4.0-rc.4",
   "restart_required": true,
-  "notes": "Candidata de empacotamento transacional; sem suporte a conteúdo web.",
+  "notes": "Auditoria do ciclo de vida: RSA no servidor, systemd estruturado, recuperação inicial verificada e provisionamento com diagnóstico. Pendente de homologação real.",
   "schema": 1,
   "files": {},
   "target": {

@@ -171,6 +171,23 @@ def app_version(app):
     raise ValueError("APP_VERSION não encontrada")
 
 
+def verify_additive_migration(before, after):
+    """Rollback code is permitted only when all previous columns and rows survive."""
+    integrity(after)
+    with closing(sqlite3.connect(after, uri=True)) as db:
+        db.execute("ATTACH DATABASE ? AS previous", (Path(before).resolve().as_uri() + "?mode=ro",))
+        tables = db.execute("SELECT name FROM previous.sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'").fetchall()
+        for (table,) in tables:
+            quoted = '"' + table.replace('"', '""') + '"'
+            old = db.execute(f"PRAGMA previous.table_info({quoted})").fetchall()
+            new = db.execute(f"PRAGMA main.table_info({quoted})").fetchall()
+            if not set((c[1], c[2], c[5]) for c in old) <= set((c[1], c[2], c[5]) for c in new):
+                raise ValueError("Migração não aditiva: recuperação administrativa explícita necessária")
+            columns = ",".join('"' + c[1].replace('"', '""') + '"' for c in old)
+            if db.execute(f"SELECT {columns} FROM previous.{quoted} EXCEPT SELECT {columns} FROM main.{quoted} LIMIT 1").fetchone():
+                raise ValueError("Migração altera/remove dados: rollback automático bloqueado")
+
+
 def snapshot(data, env, backups, metadata):
     """Caller must quiesce all writers for cross-file consistency."""
     safe_tree(data)
@@ -198,7 +215,16 @@ def snapshot(data, env, backups, metadata):
         }
         (stage / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
         verify_snapshot(stage)
-        stage.rename(final)
+        # Windows indexing may briefly retain a just-closed SQLite handle.
+        # Linux permission errors are never retried or bypassed.
+        for attempt in range(20):
+            try:
+                stage.rename(final)
+                break
+            except PermissionError:
+                if os.name != "nt" or attempt == 19:
+                    raise
+                time.sleep(0.05)
         return final
     except BaseException:
         # Keep incomplete evidence; retention never selects .partial directories.
@@ -708,6 +734,13 @@ def update(commit, branch, allow_branch_switch=False):
     run(python, "-m", "pip", "check")
     static_checks(candidate, python)
     with isolated_test_environment() as (test_root, env):
+        migration_db = test_root / "migration.sqlite"
+        sqlite_backup(initial_backup / "digital_signage.db", migration_db)
+        migration_env = dict(env, DS_DB_FILE=str(migration_db))
+        with (test_root / "migration.log").open("w", encoding="utf-8") as migration_log:
+            run(python, "-c", "import app", cwd=candidate, env=migration_env,
+                stdout=migration_log, stderr=subprocess.STDOUT)
+        verify_additive_migration(initial_backup / "digital_signage.db", migration_db)
         with (test_root / "pytest.log").open("w", encoding="utf-8") as log:
             os.chmod(test_root / "pytest.log", 0o600)
             run(python, "-m", "pytest", "-q", "-p", "no:cacheprovider",

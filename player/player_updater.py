@@ -13,6 +13,11 @@ PACKAGES_DIR = BASE_DIR / "packages"
 MAINTENANCE = Path("/usr/local/lib/digital-signage-player/player_release.py")
 
 
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        raise ValueError("Release redirects are not allowed")
+
+
 def build_url(server_base: str, url: str) -> str:
     if url.startswith("http://") or url.startswith("https://"):
         return url
@@ -29,13 +34,14 @@ def request_json(server_base: str, tv_id: str, token: str, command_id: str, payl
         headers["Authorization"] = f"Bearer {token}"
     try:
         req = urllib.request.Request(url, data=body, headers=headers, method="POST")
-        with urllib.request.urlopen(req, timeout=15) as resp:
+        with urllib.request.build_opener(NoRedirect()).open(req, timeout=15) as resp:
             resp.read()
     except Exception as exc:
-        print(f"[UPDATER] ack falhou: {exc}")
+        print(f"[UPDATER] ack falhou: {type(exc).__name__}")
 
 
 def ack(args, status: str, progress: int, message: str, result: dict | None = None) -> None:
+    message = message.replace(args.device_token, "[redacted]") if args.device_token else message
     request_json(args.server_base, args.tv_id, args.device_token, args.command_id, {
         "status": status,
         "progress": progress,
@@ -74,13 +80,14 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="Digital Signage Player Updater")
     parser.add_argument("--server-base", required=True)
     parser.add_argument("--tv-id", required=True)
-    parser.add_argument("--device-token", default="")
     parser.add_argument("--command-id", default="")
     parser.add_argument("--url", required=True)
+    parser.add_argument("--signature-url", default="")
     parser.add_argument("--sha256", required=True)
     parser.add_argument("--version", required=True)
     parser.add_argument("--server-version", required=True)
     args = parser.parse_args()
+    args.device_token = os.environ.get("DS_DEVICE_TOKEN", "")
 
     # The caller launches this process in its own transient systemd unit.
     # Restarting the player therefore cannot kill the transaction supervisor.
@@ -97,12 +104,21 @@ def main() -> int:
             ack(args, "running", 20, "Baixando pacote")
             download(args, package)
             unpack(package, Path(work) / "validated", args.sha256, args.version)
+            signature_args = []
+            if args.signature_url:
+                import copy
+                signed = copy.copy(args)
+                signed.url = args.signature_url
+                signature = Path(work) / "release.sig"
+                download(signed, signature)
+                signature_args = ["--signature", str(signature)]
             ack(args, "running", 60, "Pacote validado; iniciando transação e verificação de saúde")
             result = subprocess.run([
                 "sudo", "-n", str(MAINTENANCE), "deploy",
                 "--package", str(package), "--sha256", args.sha256,
                 "--version", args.version, "--user", pwd.getpwuid(os.getuid()).pw_name,
                 "--server-version", args.server_version,
+                *signature_args,
             ], capture_output=True, text=True, timeout=600)
             if result.returncode:
                 raise RuntimeError((result.stderr or result.stdout)[-3000:])

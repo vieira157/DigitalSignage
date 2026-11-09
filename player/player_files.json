@@ -1,6 +1,8 @@
 {
   "schema": 1,
   "files": [
+    {"path": "wait_graphical.py", "required": true, "mode": "0644", "targets": ["player"]},
+    {"path": "web_content.py", "required": true, "mode": "0644", "targets": ["player"]},
     {
       "path": "local_player.py",
       "required": true,

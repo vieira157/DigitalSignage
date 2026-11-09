@@ -22,7 +22,7 @@ from pathlib import Path
 # Foco: estabilidade no Raspberry Pi físico
 # ============================================================
 
-PLAYER_VERSION = "3.2.3-rc.1"
+PLAYER_VERSION = "3.3.0-rc.4"
 
 SERVER_BASE = os.getenv("DS_SERVER_BASE", "").strip().rstrip("/")
 TV_ID = os.getenv("DS_TV_ID", "").strip().upper()
@@ -487,6 +487,7 @@ def collect_urls(data: object) -> set[str]:
 
 
 def rewrite_urls_to_local(data: dict) -> dict:
+    from web_content import validate_url
     cloned = json.loads(
         json.dumps(data, ensure_ascii=False)
     )
@@ -504,6 +505,9 @@ def rewrite_urls_to_local(data: dict) -> dict:
 
         if not isinstance(content, dict):
             continue
+
+        if content.get("content_type") == "web":
+            validate_url(content.get("web_url"))
 
         url = content.get("url")
 
@@ -781,7 +785,7 @@ def browser_running() -> bool:
 
 
 def chromium_executable() -> str | None:
-    return shutil.which("firefox")
+    return shutil.which("firefox-esr") or shutil.which("firefox")
 
 
 def wayland_available() -> bool:
@@ -1332,6 +1336,8 @@ def advanced_telemetry() -> dict:
     return {
         "hostname": socket.gethostname(),
         "os_version": os_version_text(),
+        "architecture": platform.machine(),
+        "python_version": platform.python_version(),
         "uptime_seconds": uptime_seconds(),
         "cpu_percent": cpu_percent(),
         "memory_percent": memory_percent(),
@@ -1414,13 +1420,14 @@ def execute_command(command: dict) -> None:
                 "systemd-run", "--user", "--collect",
                 f"--unit=digital-signage-update-{command_id}",
                 "--property=Type=exec",
+                f"--property=EnvironmentFile={BASE_DIR / 'player.env'}",
                 "python3",
                 str(UPDATER_SCRIPT),
                 "--server-base", SERVER_BASE,
                 "--tv-id", TV_ID,
-                "--device-token", DEVICE_TOKEN,
                 "--command-id", str(command_id),
                 "--url", url,
+                "--signature-url", str(args.get("signature_url") or ""),
                 "--sha256", sha256,
                 "--version", version,
                 "--server-version", server_version,
@@ -1690,6 +1697,10 @@ class PlayerHandler(BaseHTTPRequestHandler):
         content_type: str,
         content_length: int | None = None,
     ) -> None:
+        if content_type.startswith("text/html"):
+            from web_content import frame_policy
+            self.send_header("Content-Security-Policy", frame_policy())
+            self.send_header("Referrer-Policy", "no-referrer")
         self.send_header(
             "Content-Type",
             content_type,
@@ -2026,6 +2037,20 @@ class PlayerHandler(BaseHTTPRequestHandler):
 
         path = parsed.path
 
+        if path == "/web-probe":
+            from web_content import probe
+            url = urllib.parse.parse_qs(parsed.query).get("url", [""])[0]
+            state = load_state() or {}
+            permitted = {i.get("content", {}).get("web_url"): i["content"].get("web_timeout", 10)
+                         for i in state.get("playlist", [])
+                         if isinstance(i, dict) and i.get("content", {}).get("content_type") == "web"}
+            if url not in permitted:
+                self._send_bytes(b"{}", 403, "application/json")
+                return
+            timeout = max(1, min(60, float(permitted[url] or 10)))
+            self._send_bytes(json.dumps(probe(url, timeout=timeout)).encode(), 200, "application/json")
+            return
+
         if path in {"/", "/index.html"}:
             if not HTML_FILE.exists():
                 self._send_bytes(
@@ -2206,6 +2231,9 @@ class PlayerHandler(BaseHTTPRequestHandler):
                     or ""
                 )[:500],
                 "reported_at": now_ts(),
+                "diagnostics": {k: v for k, v in (data.get("diagnostics") or {}).items()
+                                if k in {"iframe_count", "image_width", "image_height", "object_fit", "video_muted", "completed_video_count"}}
+                               if isinstance(data.get("diagnostics"), dict) else {},
             }
 
             with state_lock:

@@ -69,6 +69,22 @@ def digest(path):
     return h.hexdigest()
 
 
+def verify_release_signature(package, signature, key=Path("/etc/digital-signage/player-release-public.pem")):
+    """The device trusts a locally installed key, never a key supplied by a server."""
+    safe_target(key)
+    info = key.stat()
+    if os.name == "posix" and (info.st_uid != 0 or info.st_mode & 0o022):
+        raise ValueError("Release trust key must be root-owned and not writable by others")
+    parent_info = key.parent.stat()
+    if os.name == "posix" and (parent_info.st_uid != 0 or parent_info.st_mode & 0o022):
+        raise ValueError("Release trust directory must be root-owned and not writable by others")
+    if Path(signature).stat().st_size > 16384:
+        raise ValueError("Invalid release signature size")
+    subprocess.run(["openssl", "dgst", "-sha256", "-verify", str(key),
+                    "-signature", str(signature), str(package)],
+                   check=True, capture_output=True, timeout=30)
+
+
 def relative(name):
     if not isinstance(name, str) or not name or "\\" in name or ":" in name:
         raise ValueError("Invalid catalog/archive path")
@@ -166,7 +182,7 @@ def manifest(root, expected_version=None, verify=True):
                            [a.name for a in node.names] if isinstance(node, ast.Import) else [])
                 for module in modules:
                     local = (module or "").split(".")[0] + ".py"
-                    if local in {"stability_agent.py", "player_release.py"} and local not in names:
+                    if local in {"stability_agent.py", "player_release.py", "web_content.py"} and local not in names:
                         raise ValueError("Required imported module missing: " + local)
             if name == "local_player.py":
                 declared = [ast.literal_eval(n.value) for n in tree.body if isinstance(n, ast.Assign)
@@ -400,6 +416,7 @@ def supervisor_alive(journal):
 
 def validate_installed(layout, version=None):
     data, cat, names = manifest(layout.player, version)
+    ensure_state_compatible(layout, data["version"])
     for entry in cat["files"]:
         for target in entry["targets"]:
             path = layout.target(target, entry["path"])
@@ -412,6 +429,31 @@ def validate_installed(layout, version=None):
     if not (layout.player / "player.env").is_file():
         raise ValueError("Device configuration missing")
     return data
+
+
+def ensure_state_compatible(layout, version):
+    state = layout.player / "state.json"
+    if not state.exists() or version_key(version) >= version_key("3.3.0-rc.1"):
+        return
+    safe_target(state)
+    data = json.loads(state.read_text(encoding="utf-8"))
+    if any(i.get("content", {}).get("content_type") == "web" for i in data.get("playlist", []) if isinstance(i, dict)):
+        raise ValueError("Cached web publication is incompatible with requested Player; sync image/video publication first")
+
+
+def restore_compatible_state(backup, journal, layout):
+    version = journal.get("previous_version")
+    if not version:
+        return
+    try:
+        ensure_state_compatible(layout, version)
+    except ValueError:
+        saved = Path(backup) / "state-before.json"
+        if not journal.get("state_before_sha256") or digest(saved) != journal["state_before_sha256"]:
+            raise RollbackError("Compatible cached state backup unavailable")
+        install_file(saved, layout.player / "state.json", 0o600,
+                     (layout.uid, layout.gid) if layout.uid is not None else None)
+        ensure_state_compatible(layout, version)
 
 
 def boot_recover(root, layout, services):
@@ -439,6 +481,9 @@ def boot_recover(root, layout, services):
         if journals:
             _, latest = max(journals, key=lambda item: item[1].get("updated_ns", 0))
             expected = latest.get("version") if latest["state"] in {"committed", "verified"} else latest.get("previous_version")
+        if journals and not expected:
+            verify_restored(latest, layout)
+            raise RollbackError("TX_EMPTY_RECOVERED: instalação inicial revertida; não há Player anterior para iniciar. Gere nova tentativa administrativa")
         validate_installed(layout, expected)
         return "Boot permitted: installed catalog verified"
     backup, journal = pending[0]
@@ -462,9 +507,11 @@ def boot_recover(root, layout, services):
         for record in journal["files"]:
             if record["exists"] and (Path(record["saved"]).parent != backup or digest(record["saved"]) != record["sha256"]):
                 raise RollbackError("Preparation backup invalid; administrative intervention required")
-        validate_installed(layout, journal.get("previous_version"))
+        verify_restored(journal, layout)
         journal["automatic_recovery_attempts"] = 1
         save_journal(backup, journal, "aborted_before_apply")
+        if not journal.get("previous_version"):
+            raise RollbackError("TX_EMPTY_RECOVERED: preparação abortada; não há Player anterior para iniciar")
         return "Boot permitted: interrupted preparation aborted; evidence retained"
     # A dead supervisor is never evidence of successful health verification.
     # Damaged staging is recorded, but a complete backup can still restore safely.
@@ -493,12 +540,14 @@ def boot_recover(root, layout, services):
     services.boot_mode = True
     recover(backup, layout, services, automatic=True)
     try:
-        validate_installed(layout, journal.get("previous_version"))
+        verify_restored(journal, layout)
     except Exception as exc:
         journal = json.loads((backup / "transaction.json").read_text())
         journal["recovery_errors"] = ["Restored installation verification failed: " + type(exc).__name__]
         save_journal(backup, journal, "rollback_incomplete")
         raise RollbackError("Restored installation invalid; Player blocked; administrative intervention required") from exc
+    if not journal.get("previous_version"):
+        raise RollbackError("TX_EMPTY_RECOVERED: rollback inicial verificado; não há Player anterior para iniciar")
     return "Boot permitted: rollback verified; backup and diagnostics retained"
 
 
@@ -549,6 +598,40 @@ def restore_files(records):
     return errors
 
 
+def verify_restored(journal, layout):
+    """An empty pre-install state is valid; it is not an installed release."""
+    for record in journal["files"]:
+        path = Path(record["path"])
+        if record["exists"]:
+            if not path.is_file() or digest(path) != record["sha256"]:
+                raise RollbackError("TX_RESTORE_VERIFY: arquivo anterior não restaurado")
+            if os.name == "posix" and (stat.S_IMODE(path.stat().st_mode) != record["mode"] or path.stat().st_uid != record["uid"] or path.stat().st_gid != record["gid"]):
+                raise RollbackError("TX_RESTORE_VERIFY: permissões anteriores não restauradas")
+        elif path.exists():
+            raise RollbackError("TX_RESTORE_VERIFY: arquivo novo permaneceu após rollback")
+    if journal.get("previous_version"):
+        # The snapshot is authoritative for administrator-customized unit files;
+        # they need not equal the packaged defaults. Player files still need a
+        # valid catalog/version. Every external destination was checked above.
+        manifest(layout.player, journal["previous_version"])
+
+
+def cleanup_created_directories(journal, layout):
+    # Only empty directories recorded before mutation, within managed roots.
+    # Runtime data and all backup/journal evidence are retained.
+    roots = (layout.player, layout.home / ".config", layout.system / "etc", layout.system / "usr/local/lib")
+    for value in sorted(journal.get("created_directories", []), key=lambda v: len(Path(v).parts), reverse=True):
+        path = Path(value)
+        if not any(path == root or path.is_relative_to(root) for root in roots):
+            continue
+        if path.exists() and not path.is_dir():
+            continue
+        try:
+            path.rmdir()
+        except (FileNotFoundError, OSError):
+            pass
+
+
 def save_journal(backup, journal, state):
     journal["state"] = state
     journal["updated_ns"] = time.time_ns()
@@ -567,7 +650,8 @@ def recover(backup, layout, services, automatic=False):
     journal = json.loads((backup / "transaction.json").read_text())
     if supervisor_alive(journal):
         raise RollbackError("Active deployment is pending; concurrent rollback blocked")
-    if journal["state"] in {"staging", "backing_up", "prepared"}:
+    if journal["state"] in {"preparing", "staging", "staged", "backing_up", "prepared"}:
+        verify_restored(journal, layout)
         save_journal(backup, journal, "aborted_before_apply")
         return
     if journal["state"] not in {"installing", "services_applied", "awaiting_restart", "verifying", "awaiting_verification", "rollback_ready", "rolling_back", "rollback_incomplete", "committed"}:
@@ -596,10 +680,19 @@ def recover(backup, layout, services, automatic=False):
     except Exception as exc:
         errors.append("stop: " + str(exc))
     if not errors:
+        try:
+            prepare = getattr(services, "prepare_restore", None)
+            if prepare: prepare(journal["services"])
+        except Exception as exc:
+            errors.append("SYS_RESTORE: " + str(exc))
+    if not errors:
         errors.extend(restore_files(journal["files"]))
     if not errors:
         try:
+            restore_compatible_state(backup, journal, layout)
             services.restore(journal["services"])
+            verify_restored(journal, layout)
+            cleanup_created_directories(journal, layout)
             if journal.get("previous_version") and not getattr(services, "boot_mode", False) and services.was_running(journal["services"]):
                 services.health(journal["previous_version"])
         except Exception as exc:
@@ -614,7 +707,7 @@ def resume_pending(root, layout, services):
     pending = []
     for path in Path(root).glob("*/transaction.json"):
         state = json.loads(path.read_text())["state"]
-        if state not in {"committed", "rolled_back", "aborted_before_apply"}:
+        if state not in {"committed", "verified", "rolled_back", "aborted_before_apply"}:
             pending.append(path.parent)
     if len(pending) > 1:
         raise RollbackError("Multiple incomplete transactions; administrative review required")
@@ -635,6 +728,7 @@ def deployment(payload, layout, services, backup, env_source=None, adopt_legacy=
     """
     payload, backup = Path(payload), Path(backup)
     data, cat, names = manifest(payload)
+    ensure_state_compatible(layout, data["version"])
     def point(name):
         if checkpoint:
             checkpoint(name)
@@ -690,6 +784,7 @@ def deployment(payload, layout, services, backup, env_source=None, adopt_legacy=
             new[layout.target(target, entry["path"])] = (config, int(entry["mode"], 8), target)
     preflight(set(old) | set(new) | set(legacy_paths) | {layout.system / e["target"] for e in cat["generated"]},
               [s for s, _, _ in new.values()], backup)
+    service_state = services.snapshot(cat["units"])
     point("before_backup")
     backup.mkdir(parents=True, exist_ok=False)
     os.chmod(backup, 0o700)
@@ -701,6 +796,12 @@ def deployment(payload, layout, services, backup, env_source=None, adopt_legacy=
         save_journal(backup, journal, state)
     save("backing_up")
     staged_env = backup / "new.env"
+    state_path = layout.player / "state.json"
+    if state_path.is_file():
+        safe_target(state_path)
+        saved_state = backup / "state-before.json"
+        install_file(state_path, saved_state, 0o600)
+        journal["state_before_sha256"] = digest(saved_state)
     shutil.copyfile(config, staged_env)
     os.chmod(staged_env, 0o600)
     for path, (src, mode, kind) in list(new.items()):
@@ -734,8 +835,8 @@ def deployment(payload, layout, services, backup, env_source=None, adopt_legacy=
         journal["files"] = records
         save("backing_up")
         point("during_backup")
-    service_state = services.snapshot(cat["units"])
     journal["services"] = service_state
+    journal["created_directories"] = [str(p) for p in sorted(missing_dirs,key=str)]
     save("prepared")
     point("after_backup")
     save("staging")
@@ -797,13 +898,21 @@ def deployment(payload, layout, services, backup, env_source=None, adopt_legacy=
         except Exception as exc:
             errors.append("stop: " + str(exc))
         if not errors:
+            try:
+                prepare = getattr(services, "prepare_restore", None)
+                if prepare: prepare(service_state)
+            except Exception as exc:
+                errors.append("SYS_RESTORE: " + str(exc))
+        if not errors:
             errors.extend(restore_files(records))
         # Never restart a mixture of old/new files after a failed file restore.
         if not errors:
             try:
+                restore_compatible_state(backup, journal, layout)
                 save("rollback_ready")
                 with getattr(services, "restart_window", nullcontext)():
                     services.restore(service_state)
+                verify_restored(journal, layout)
                 if previous_version and services.was_running(service_state):
                     services.health(previous_version)
             except Exception as exc:
@@ -831,18 +940,19 @@ class SystemServices:
         prefix = (["runuser", "-u", self.user, "--", "env", f"XDG_RUNTIME_DIR=/run/user/{self.uid}",
                    f"DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/{self.uid}/bus", "systemctl", "--user"]
                   if scope == "user" else ["systemctl"])
-        return subprocess.run(prefix + list(args), check=check, capture_output=True, text=True, timeout=45)
+        environment = dict(os.environ, LC_ALL="C", LANG="C")
+        return subprocess.run(prefix + list(args), check=check, capture_output=True, text=True,
+                              timeout=120 if args and args[0] in {"start", "restart", "stop"} else 45, env=environment)
 
     def require_offline_migration(self):
         name = "digital-signage-player.service"
-        enabled = self.command("user", "is-enabled", name, check=False).stdout.strip()
-        active = self.command("user", "is-active", name, check=False).stdout.strip()
-        if enabled not in {"disabled", "not-found"} or active not in {"inactive", "failed", "unknown"}:
+        enabled, active = self.unit_state("user", name)
+        if enabled not in {"disabled", "not-found"} or active not in {"inactive", "failed"}:
             raise RuntimeError("First recovery adoption requires administrator stop and disable of the old Player service before deploy --adopt-legacy")
 
     def assert_player_stopped(self):
-        result = self.command("user", "is-active", "digital-signage-player.service", check=False)
-        if result.stdout.strip() not in {"inactive", "failed", "unknown"}:
+        _, active = self.unit_state("user", "digital-signage-player.service")
+        if active not in {"inactive", "failed"}:
             raise RollbackError("Player is active or transitioning; stop it before administrative recovery")
 
     def snapshot(self, units):
@@ -850,23 +960,32 @@ class SystemServices:
         self.command("user", "show-environment")
         result = []
         for unit in units:
-            enabled = self.command(unit["scope"], "is-enabled", unit["name"], check=False)
-            status = enabled.stdout.strip() or enabled.stderr.strip()
-            if "not exist" in status or "not found" in status:
-                status = "not-found"
-            if status not in {"enabled", "disabled", "static", "not-found"}:
-                raise RuntimeError("Unsupported unit state: " + status)
-            active = self.command(unit["scope"], "is-active", unit["name"], check=False)
-            if active.stdout.strip() not in {"active", "inactive", "failed", "unknown"}:
-                raise RuntimeError("Unit is transitioning; retry later")
-            if not unit["start"] and active.stdout.strip() == "active":
+            status, active = self.unit_state(unit["scope"], unit["name"])
+            if not unit["start"] and active == "active":
                 raise RuntimeError("One-shot maintenance is running; retry after it finishes")
-            result.append({**unit, "previous_enabled": status, "previous_active": active.stdout.strip() == "active"})
+            result.append({**unit, "previous_enabled": status, "previous_active": active == "active"})
         linger = subprocess.run(["loginctl", "show-user", self.user, "--property=Linger", "--value"],
                                 check=True, capture_output=True, text=True, timeout=15).stdout.strip()
         if linger not in {"yes", "no"}:
             raise RuntimeError("Cannot snapshot user linger")
         return {"units": result, "linger": linger}
+
+    def unit_state(self, scope, name):
+        # A missing bus and a missing unit can have the same localized stderr.
+        # Probe the manager separately; accept absence only from structured fields.
+        manager = self.command(scope, "show", "--property=Version", "--value", check=False)
+        if manager.returncode or not manager.stdout.strip():
+            raise RuntimeError("SYS_MANAGER: systemd indisponível; verifique sessão/bus/permissões")
+        result = self.command(scope, "show", "--all", "--property=LoadState,ActiveState,UnitFileState", name, check=False)
+        fields = dict(line.split("=", 1) for line in result.stdout.splitlines() if "=" in line)
+        if result.returncode not in {0, 1, 4} or set(fields) != {"LoadState", "ActiveState", "UnitFileState"}:
+            raise RuntimeError("SYS_QUERY: falha na verificação estruturada do serviço " + name)
+        load, active, enabled = (fields[k] for k in ("LoadState", "ActiveState", "UnitFileState"))
+        if load == "not-found" and active == "inactive" and enabled in {"", "not-found"}:
+            return "not-found", "inactive"
+        if result.returncode or load != "loaded" or enabled not in {"enabled", "disabled", "static"} or active not in {"active", "inactive", "failed"}:
+            raise RuntimeError("SYS_STATE: estado não suportado/transitório; intervenção antes de alterar " + name)
+        return enabled, active
 
     def policy(self):
         if not re.fullmatch(r"[a-z_][a-z0-9_-]{0,31}", self.user):
@@ -898,9 +1017,11 @@ class SystemServices:
         for unit in reversed(units):
             if self.boot_mode and unit["scope"] == "user":
                 continue  # Do not cancel the Player job waiting for this gate.
-            result = self.command(unit["scope"], "stop", unit["name"], check=False)
-            if result.returncode and not any(t in result.stderr.lower() for t in ("not loaded", "not found", "does not exist")):
-                raise RuntimeError("Unable to stop " + unit["name"])
+            if self.unit_state(unit["scope"], unit["name"])[0] == "not-found":
+                continue
+            self.command(unit["scope"], "stop", unit["name"])
+            if self.unit_state(unit["scope"], unit["name"])[1] == "active":
+                raise RuntimeError("SYS_STOP: serviço permanece ativo " + unit["name"])
 
     def reload(self):
         self.command("system", "daemon-reload")
@@ -921,7 +1042,7 @@ class SystemServices:
                 self.command(unit["scope"], "is-active", "--quiet", unit["name"])
 
     def health(self, version):
-        deadline = time.monotonic() + 45
+        deadline = time.monotonic() + 120
         consecutive = 0
         opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
         while time.monotonic() < deadline:
@@ -930,13 +1051,24 @@ class SystemServices:
                     payload = json.loads(response.read(65536))
                 if payload.get("status") != "ok" or payload.get("player_version") != version:
                     raise ValueError("Unexpected health/version")
+                if payload.get("browser_running") is not True:
+                    raise ValueError("Browser is not running")
+                playback = payload.get("playback") or {}
+                if not playback.get("browser_session") or not 0 <= time.time() - float(playback.get("reported_at", 0)) < 10:
+                    raise ValueError("Fresh browser telemetry required")
                 consecutive += 1
                 if consecutive >= 3:
                     return
             except Exception:
                 consecutive = 0
             time.sleep(1)
-        raise RuntimeError("New Player health/version check failed")
+        raise RuntimeError("PLAYER_HEALTH: versão/Firefox/telemetria não confirmados após inicialização")
+
+    def prepare_restore(self, states):
+        # Remove newly enabled links while their unit files still exist.
+        for unit in states["units"]:
+            if unit["previous_enabled"] != "enabled" and self.unit_state(unit["scope"], unit["name"])[0] != "not-found":
+                self.command(unit["scope"], "disable", unit["name"])
 
     def restore(self, states):
         # Disable new links even for units absent in the previous installation.
@@ -949,17 +1081,16 @@ class SystemServices:
                     self.command(unit["scope"], "enable", unit["name"])
                 else:
                     result = self.command(unit["scope"], "disable", unit["name"], check=False)
-                    if result.returncode and enabled != "not-found":
-                        raise RuntimeError("Cannot restore enablement")
+                    if result.returncode and not (enabled == "not-found" and self.unit_state(unit["scope"],unit["name"])[0] == "not-found"):
+                        raise RuntimeError("SYS_RESTORE: não foi possível restaurar habilitação")
                 if unit["previous_active"] and not (self.boot_mode and unit["scope"] == "user"):
                     self.command(unit["scope"], "start", unit["name"])
                     self.command(unit["scope"], "is-active", "--quiet", unit["name"])
-                result = self.command(unit["scope"], "is-enabled", unit["name"], check=False)
-                observed = result.stdout.strip() or result.stderr.strip()
-                if "not exist" in observed or "not found" in observed:
-                    observed = "not-found"
+                observed, active = self.unit_state(unit["scope"],unit["name"])
                 if observed != enabled:
                     raise RuntimeError("Enablement verification failed")
+                if not (self.boot_mode and unit["scope"] == "user") and (active == "active") != unit["previous_active"]:
+                    raise RuntimeError("SYS_RESTORE: atividade anterior não restaurada")
             except Exception as exc:
                 failures.append(unit["name"] + ": " + str(exc))
         try:
@@ -980,6 +1111,7 @@ def main():
     deploy = sub.add_parser("deploy")
     deploy.add_argument("--package", type=Path, required=True)
     deploy.add_argument("--sha256", required=True)
+    deploy.add_argument("--signature", type=Path)
     deploy.add_argument("--version", required=True)
     deploy.add_argument("--server-version", required=True)
     deploy.add_argument("--user", required=True)
@@ -1016,7 +1148,7 @@ def main():
             resumed = resume_pending("/var/backups/digital-signage-player",
                                      Layout(account.pw_dir, "/", account.pw_uid, account.pw_gid),
                                      SystemServices(args.user, account.pw_uid, "http://127.0.0.1:8765/health", boot_mode=True))
-        print("Previous transaction recovered" if resumed else "No pending transaction")
+        print("TX_RECOVERED: estado anterior verificado; examine o journal em /var/backups/digital-signage-player. Isso não confirma Player instalado/saudável" if resumed else "TX_IDLE: nenhuma transação pendente")
         return 0
     if args.action == "recover":
         # The generated sudoers rule grants deploy only, never recover.
@@ -1028,7 +1160,7 @@ def main():
         with deployment_lock("/run/lock/digital-signage-player-deploy.lock"):
             recover(args.backup, Layout(account.pw_dir, "/", account.pw_uid, account.pw_gid),
                     SystemServices(args.user, account.pw_uid, "http://127.0.0.1:8765/health", boot_mode=True))
-        print("Rollback complete; inspect diagnostics, then start the Player through its recovery gate")
+        print("TX_RECOVERED: arquivos/permissões/serviços anteriores verificados. Consulte transaction.json; inicie o Player pelo recovery gate somente se havia instalação anterior")
         return 0
     maintenance_entry = Path(__file__).resolve().parent == Path("/usr/local/lib/digital-signage-player")
     if account.pw_uid == 0 or (maintenance_entry and os.environ.get("SUDO_USER", args.user) not in {"root", args.user}):
@@ -1036,27 +1168,39 @@ def main():
     # The passwordless maintenance entry point is not permission to install
     # arbitrary root code. Infrastructure must approve exact release digests.
     unprivileged = os.environ.get("SUDO_USER") not in {None, "root"}
+    require_signature = False
     if unprivileged and maintenance_entry:
         if args.env_file or args.adopt_legacy:
             raise RuntimeError("Migration/configuration requires an administrator")
         approvals = Path("/etc/digital-signage/player-release-allowlist.json")
         safe_target(approvals)
-        info = approvals.stat()
-        if info.st_uid != 0 or info.st_mode & 0o022:
-            raise RuntimeError("Release allowlist must be root-owned and not writable by others")
-        approved = json.loads(approvals.read_text())
-        if approved.get(args.version) != args.sha256.lower():
-            raise RuntimeError("Release digest not approved by infrastructure")
+        approved = {}
+        if approvals.exists():
+            info = approvals.stat()
+            if info.st_uid != 0 or info.st_mode & 0o022:
+                raise RuntimeError("Release allowlist must be root-owned and not writable by others")
+            approved = json.loads(approvals.read_text())
+        require_signature = approved.get(args.version) != args.sha256.lower()
+        if require_signature and not args.signature:
+            raise RuntimeError("Release requires a trusted signature or an administrative digest approval")
     layout = Layout(account.pw_dir, "/", account.pw_uid, account.pw_gid)
     lock_path = Path("/run/lock/digital-signage-player-deploy.lock")
     with deployment_lock(lock_path) as lock_handle:
         backup = Path("/var/backups/digital-signage-player") / uuid.uuid4().hex
         if resume_pending(backup.parent, layout, SystemServices(args.user, account.pw_uid, "http://127.0.0.1:8765/health", boot_mode=True)):
-            raise RuntimeError("Previous transaction recovered; review it before requesting another deployment")
+            raise RuntimeError("TX_RECOVERED_RETRY: transação anterior restaurada e verificada; nova instalação NÃO executada. Examine o journal em /var/backups/digital-signage-player; depois solicite nova tentativa pelo painel. Não reutilize código consumido")
         with tempfile.TemporaryDirectory(prefix="signage-release-") as temporary:
             # Copy before validation: no mutable user-owned package is consumed twice.
             package = Path(temporary) / "package.zip"
+            if not args.package.is_file() or args.package.stat().st_size > MAX_BYTES:
+                raise ValueError("Package is not a bounded regular file")
             shutil.copyfile(args.package, package)
+            if args.signature:
+                signature = Path(temporary) / "release.sig"
+                shutil.copyfile(args.signature, signature)
+                verify_release_signature(package, signature)
+            elif require_signature:
+                raise RuntimeError("Release signature missing")
             payload = Path(temporary) / "payload"
             data, _ = unpack(package, payload, args.sha256, args.version)
             compatible(data, args.server_version, platform.system(), platform.machine(), __import__("sys").version_info)

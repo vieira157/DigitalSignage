@@ -42,7 +42,7 @@ def load(path, name):
 
 
 @pytest.fixture
-def bootstrap(tmp_path, monkeypatch):
+def bootstrap(tmp_path, monkeypatch, trusted_lab):
     code = tmp_path / "code"
     code.mkdir()
     shutil.copy2(ROOT / "app.py", code / "app.py")
@@ -263,18 +263,25 @@ def test_http_proxy_cookie_and_audit(ds):
     assert client.post("/logout", headers=csrf_headers(client, ds), follow_redirects=False).status_code == 303
 
 
-def test_release_upload_duplicate_preserves_original(ds):
+def test_release_upload_duplicate_preserves_original(ds, tmp_path):
     client = TestClient(ds.app)
     login(client, ds)
     packages = []
+    from player.player_release import build, catalog
+    source = tmp_path / "source"
+    for entry in catalog(ROOT / "player")["files"]:
+        target = source / entry["path"]
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(ROOT / "player" / entry["path"], target)
+    version = json.loads((source / "manifest.json").read_text())["version"]
     for marker in (b"first synthetic package", b"duplicate package"):
-        stream = BytesIO()
-        with __import__("zipfile").ZipFile(stream, "w") as archive:
-            archive.writestr("marker.txt", marker)
-        packages.append(stream.getvalue())
+        (source / "README.md").write_bytes(marker)
+        package = tmp_path / f"candidate-{len(packages)}.zip"
+        build(source, package)
+        packages.append(package.read_bytes())
     for payload in packages:
-        response = client.post("/releases", data={"version": "test-1"},
-                               files={"package": ("release.zip", payload, "application/zip")},
+        response = client.post("/releases", data={"version": version},
+                               files={"package": ("release.zip", payload, "application/zip"), "signature": ("release.sig", __import__("release_fixtures").sign_bytes(payload), "application/octet-stream")},
                                headers=csrf_headers(client, ds),
                                follow_redirects=False)
         assert response.status_code == 303
@@ -463,6 +470,10 @@ def test_update_rolls_back_code_and_venv_without_restoring_database(ops, tmp_pat
     monkeypatch.setattr(ops, "APP", app)
     monkeypatch.setattr(ops, "VENV", venv)
     monkeypatch.setattr(ops, "active", lambda: True)
+    backup = tmp_path / "preventive-backup"
+    backup.mkdir()
+    with sqlite3.connect(backup / "digital_signage.db") as connection:
+        connection.execute("CREATE TABLE synthetic(id INTEGER)")
     monkeypatch.setattr(ops, "live_snapshot", lambda: tmp_path / "preventive-backup")
     monkeypatch.setattr(ops, "protected_code", lambda *args: None)
     monkeypatch.setattr(ops, "runtime_readable", lambda *args: None)

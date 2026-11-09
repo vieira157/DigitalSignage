@@ -72,6 +72,7 @@ html,body{margin:0;min-height:100%;font-family:Inter,"Segoe UI",Arial,sans-serif
   <div class="sidebar-foot">{% if request.state.user %}<div class="sidebar-user"><div><strong>{{ request.state.user.full_name or request.state.user.username }}</strong>{{ request.state.user.role_label }}</div><form method="post" action="/logout"><input type="hidden" name="csrf_token" value="{{ csrf_token(request) }}"><button class="btn ghost" type="submit">Sair</button></form></div>{% endif %}<div class="sidebar-version"><span>Servidor {{ app_version or '' }}</span><span>Interface v6</span></div></div>
 </aside>
 <section class="workspace">
+  {% if lab_environment %}<div class="notice warning" role="status"><strong>LABORATÓRIO — não usar em produção.</strong> {% if lab_http_enabled %}HTTP autorizado explicitamente para instalação na rede de teste isolada.{% else %}Instalação por HTTPS; HTTP não habilitado.{% endif %}</div>{% endif %}
   <header class="topbar">
     <div><h1>{% block page_title %}Digital Signage{% endblock %}</h1><div class="sub">{% block page_subtitle %}{% endblock %}</div></div>
     <div class="top-actions">{% if request.state.user %}<span class="user-chip">{{ request.state.user.username }} · {{ request.state.user.role_label }}</span>{% endif %}{% block top_actions %}{% endblock %}</div>

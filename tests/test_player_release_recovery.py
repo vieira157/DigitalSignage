@@ -97,7 +97,7 @@ def test_incompatible_destination(lab, server, system, machine, python):
 def test_compatible_vm_and_pi(lab):
     data = json.loads((lab[0] / "manifest.json").read_text())
     for machine in ("aarch64", "armv7l", "x86_64"):
-        engine.compatible(data, "2.3.1-stability-night", "linux", machine, (3, 10))
+        engine.compatible(data, data["min_server_version"], "linux", machine, (3, 11))
 
 
 def test_target_user_and_home_are_resolved_from_account_not_environment(tmp_path, monkeypatch):
@@ -308,9 +308,11 @@ def test_concurrent_update_and_process_death_release_lock(tmp_path):
 
 
 @pytest.mark.parametrize("payload", [{"status": "ok", "player_version": "wrong"},
-                                     {"status": "error", "player_version": "new"}, None])
+                                     {"status": "error", "player_version": "new"},
+                                     {"status": "ok", "player_version": "new", "browser_running": False},
+                                     {"status": "ok", "player_version": "new", "browser_running": True}, None])
 def test_absent_unhealthy_or_wrong_version_never_succeeds(monkeypatch, payload):
-    ticks = iter(range(100))
+    ticks = iter(range(1000))
     class Response:
         def __enter__(self):
             if payload is None: raise OSError("synthetic unavailable")
@@ -320,7 +322,7 @@ def test_absent_unhealthy_or_wrong_version_never_succeeds(monkeypatch, payload):
     monkeypatch.setattr(engine.urllib.request, "build_opener", lambda *args: SimpleNamespace(open=lambda *a, **kw: Response()))
     monkeypatch.setattr(engine.time, "monotonic", lambda: next(ticks))
     monkeypatch.setattr(engine.time, "sleep", lambda seconds: None)
-    with pytest.raises(RuntimeError, match="health/version"):
+    with pytest.raises(RuntimeError, match="PLAYER_HEALTH"):
         engine.SystemServices("synthetic", 1234, "http://127.0.0.1:8765/health").health("new")
 
 
@@ -384,7 +386,7 @@ def test_nonexistent_user_bootstrap_never_contacts_server(tmp_path):
     script = Path(engine.__file__).parents[1] / "bootstrap/install_player.sh"
     env = os.environ.copy()
     env["PATH"] = posix(commands) + ":/usr/bin:/bin"
-    result = subprocess.run([str(bash), posix(script), "--server", "http://example.invalid", "--tv-id", "TEST", "--code", "SYNTHETIC",
+    result = subprocess.run([str(bash), posix(script), "--server", "http://example.invalid", "--tv-id", "TEST",
                              "--player-user", "missing"], env=env, capture_output=True, timeout=10)
     assert result.returncode == 1
     assert b"missing" in result.stdout + result.stderr
@@ -399,5 +401,5 @@ def test_rollback_enablement_query_failure_is_not_success(monkeypatch):
     monkeypatch.setattr(engine.subprocess, "run", run)
     states = {"linger": "no", "units": [{"scope": "user", "name": "digital-signage-player.service",
                                           "previous_enabled": "disabled", "previous_active": False}]}
-    with pytest.raises(RuntimeError, match="verification"):
+    with pytest.raises(RuntimeError, match="SYS_MANAGER"):
         service.restore(states)

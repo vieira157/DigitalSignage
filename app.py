@@ -6,6 +6,7 @@ import io
 import hashlib
 import hmac
 import secrets
+import shlex
 import zipfile
 from zoneinfo import ZoneInfo
 import json
@@ -18,6 +19,8 @@ import time
 import uuid
 from pathlib import Path
 from urllib.parse import urlencode
+from player.web_content import validate_url
+from deploy.lab_transport import server_policy, device_base
 from stability_monitor import init_schema as stability_init_schema, ingest as stability_ingest, summarize as stability_summarize, window as stability_window
 
 from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
@@ -31,6 +34,7 @@ from fastapi.staticfiles import StaticFiles
 # =========================================================
 
 BASE_DIR = Path(__file__).resolve().parent
+DEPLOYMENT_ENVIRONMENT, LAB_HTTP_ENABLED, PLAYER_SERVER_BASE = server_policy()
 DEFAULT_DATA_DIR = (
     Path(os.getenv("LOCALAPPDATA", str(Path.home()))) / "DigitalSignage"
     if os.name == "nt" else Path("/var/lib/digital-signage")
@@ -88,8 +92,20 @@ app.mount("/static", StaticFiles(directory=str(BASE_DIR / "static"), check_dir=F
 templates = Jinja2Templates(
     directory=str(BASE_DIR / "templates")
 )
+templates.env.globals.update(lab_environment=DEPLOYMENT_ENVIRONMENT == "lab", lab_http_enabled=LAB_HTTP_ENABLED)
+
+
+@app.middleware("http")
+async def sensitive_transport(request: Request, call_next):
+    path = request.url.path
+    sensitive = (path.startswith("/releases") or path.startswith("/api/")
+                 or path.endswith(("/provision-code", "/device-token"))
+                 or request.method not in {"GET", "HEAD", "OPTIONS"})
+    if sensitive and request.url.scheme != "https" and not LAB_HTTP_ENABLED:
+        return JSONResponse({"detail":"TRANSPORT_TLS: HTTPS obrigatório; HTTP somente em LAB explícito"},403)
+    return await call_next(request)
 APP_TIMEZONE = ZoneInfo("America/Sao_Paulo")
-APP_VERSION = "2.3.1-stability-night"
+APP_VERSION = "2.4.0-rc.4"
 OFFICIAL_PLAYER_VERSION = "3.2.2-stable"
 MIN_PASSWORD_LENGTH = 12
 LOGIN_WINDOW_SECONDS = 15 * 60
@@ -114,7 +130,7 @@ def health():
     ready = database == "ok" and all(value == "ok" for value in directories.values())
     return JSONResponse(
         {"status": "ok" if ready else "unavailable", "app_version": APP_VERSION,
-         "database": database, **directories,
+         "database": database, **directories, "lab_http_enabled": LAB_HTTP_ENABLED,
          "timestamp": datetime.now(APP_TIMEZONE).isoformat()},
         status_code=200 if ready else 503,
         headers={"Cache-Control": "no-store"},
@@ -149,6 +165,30 @@ def ensure_column(conn, table, column, definition):
 
 
 
+def validate_web_destination(url):
+    try:
+        return validate_url(url)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+def require_web_compatibility(conn, snapshot, tv_ids):
+    if not any(i.get("content_type") == "web" for i in snapshot.get("items", [])):
+        return
+    for item in snapshot["items"]:
+        if item.get("content_type") == "web":
+            validate_web_destination(item.get("web_url"))
+    from player.player_release import version_key
+    for tv_id in tv_ids:
+        row = conn.execute("SELECT player_version FROM tvs WHERE tv_id=?", (tv_id,)).fetchone()
+        try:
+            supported = row and version_key(row[0]) >= version_key("3.3.0-rc.1")
+        except (ValueError, TypeError):
+            supported = False
+        if not supported:
+            raise HTTPException(status_code=409, detail="Publicação web exige Player 3.3.0-rc.1 ou superior: " + tv_id)
+
+
 def build_playlist_snapshot(conn, playlist_id: int):
     """Serializa o rascunho atual da playlist em um snapshot imutável."""
     playlist = conn.execute(
@@ -170,12 +210,13 @@ def build_playlist_snapshot(conn, playlist_id: int):
             contents.filename,
             contents.content_type,
             contents.pages_json
+            , contents.web_url, contents.web_timeout
         FROM playlist_items
         INNER JOIN contents
             ON playlist_items.content_id = contents.id
         WHERE playlist_items.playlist_id = ?
         AND contents.archived_at IS NULL
-        AND contents.content_type IN ('image', 'video')
+        AND contents.content_type IN ('image', 'video', 'web')
         ORDER BY playlist_items.position
         """,
         (playlist_id,)
@@ -202,6 +243,8 @@ def build_playlist_snapshot(conn, playlist_id: int):
             "filename": row["filename"],
             "content_type": row["content_type"],
             "pages": pages,
+            "web_url": row["web_url"],
+            "web_timeout": row["web_timeout"],
         })
 
     return {
@@ -248,7 +291,7 @@ def snapshot_to_player_playlist(
         content_type = item.get("content_type")
         filename = item.get("filename")
 
-        if content_type not in {"image", "video"} or not isinstance(filename, str):
+        if content_type not in {"image", "video", "web"} or not isinstance(filename, str):
             continue
 
         pages = []
@@ -272,6 +315,8 @@ def snapshot_to_player_playlist(
                 "content_type": content_type,
                 "url": "/media/" + filename.replace("\\", "/"),
                 "pages": pages,
+                "web_url": validate_web_destination(item.get("web_url")) if content_type == "web" else None,
+                "web_timeout": item.get("web_timeout") or 10,
             }
         })
 
@@ -715,7 +760,7 @@ def list_active_releases(conn):
     return conn.execute(
         """
         SELECT * FROM player_releases
-        WHERE status IN ('draft', 'published', 'stable')
+        WHERE status IN ('approved', 'stable')
         ORDER BY created_at DESC
         """
     ).fetchall()
@@ -802,6 +847,9 @@ def init_db():
     """)
 
     # Relação TV -> Conteúdo
+    ensure_column(conn, "contents", "web_url", "TEXT")
+    ensure_column(conn, "contents", "web_timeout", "INTEGER DEFAULT 10")
+
     conn.execute("""
         CREATE TABLE IF NOT EXISTS tv_contents (
             tv_id TEXT PRIMARY KEY,
@@ -1029,6 +1077,8 @@ def init_db():
     ensure_column(conn, "tvs", "provision_code_hash", "TEXT")
     ensure_column(conn, "tvs", "provision_code_expires_at", "REAL")
     ensure_column(conn, "tvs", "enrolled_at", "REAL")
+    ensure_column(conn, "tvs", "installation_state", "TEXT DEFAULT 'unknown'")
+    ensure_column(conn, "tvs", "installation_error", "TEXT")
 
     conn.execute("""
         CREATE TABLE IF NOT EXISTS users (
@@ -1686,10 +1736,13 @@ async def releases_upload(
     channel: str = Form("lab"),
     notes: str = Form(""),
     package: UploadFile = File(...),
+    signature: UploadFile | None = File(None),
 ):
     user = require_role(request, "admin")
     version = version.strip()
-    channel = channel.strip().lower() if channel.strip().lower() in {"lab", "pilot", "production", "stable"} else "lab"
+    channel = channel.strip().lower()
+    if channel not in {"lab", "pilot", "production", "stable"}:
+        raise HTTPException(400, "REL_CHANNEL: canal explícito inválido")
     if not version:
         raise HTTPException(status_code=400, detail="Versão obrigatória.")
     safe_version = "".join(ch for ch in version if ch.isalnum() or ch in ".-_")[:60]
@@ -1718,13 +1771,33 @@ async def releases_upload(
             raise HTTPException(status_code=400, detail="Pacote vazio.")
         if not zipfile.is_zipfile(temp_target):
             raise HTTPException(status_code=415, detail="Assinatura ZIP inválida.")
-        with zipfile.ZipFile(temp_target) as archive:
-            if archive.testzip() is not None:
-                raise HTTPException(status_code=400, detail="Pacote ZIP corrompido.")
+        import tempfile
+        from player.player_release import unpack
+        with tempfile.TemporaryDirectory(dir=UPLOAD_TEMP_DIR) as work:
+            try:
+                unpack(temp_target, Path(work) / "payload", digest.hexdigest(), version)
+            except (ValueError, KeyError, OSError, zipfile.BadZipFile) as exc:
+                raise HTTPException(400, "Pacote do Player inválido ou incompleto.") from exc
+        if not signature or not signature.filename:
+            raise HTTPException(400, "REL_SIGNATURE: assinatura RSA obrigatória.")
+        signed = await signature.read(16385)
+        if not 1 <= len(signed) <= 16384:
+            raise HTTPException(400, "REL_SIGNATURE: assinatura inválida.")
+        target.with_suffix(".zip.sig").write_bytes(signed)
+        from deploy.release_validation import validate
+        try:
+            evidence = validate(temp_target, target.with_suffix(".zip.sig"), version, channel,
+                                DEPLOYMENT_ENVIRONMENT, APP_VERSION, UPLOAD_TEMP_DIR)
+        except Exception as exc:
+            with closing(get_db()) as audit:
+                audit_event(audit, request, "release.upload_rejected", "release", version, "REL_VALIDATION: " + type(exc).__name__)
+                audit.commit()
+            raise HTTPException(400, str(exc) if isinstance(exc, ValueError) else "REL_VALIDATION: pacote recusado") from exc
         os.replace(temp_target, target)
     except BaseException:
         temp_target.unlink(missing_ok=True)
         target.unlink(missing_ok=True)
+        target.with_suffix(".zip.sig").unlink(missing_ok=True)
         raise
     sha = digest.hexdigest()
     conn = get_db()
@@ -1733,21 +1806,103 @@ async def releases_upload(
             """
             INSERT INTO player_releases
             (version, channel, filename, original_filename, sha256, size_bytes, status, notes, created_by, created_at)
-            VALUES (?, ?, ?, ?, ?, ?, 'published', ?, ?, ?)
+            VALUES (?, ?, ?, ?, ?, ?, 'draft', ?, ?, ?)
             """,
             (version, channel, filename, package.filename or filename, sha, size, notes.strip(), user["id"], time.time()),
         )
-        audit_event(conn, request, "release.upload", "release", version, f"Canal: {channel}; SHA256: {sha}")
+        audit_event(conn, request, "release.upload", "release", version, json.dumps({k:v for k,v in evidence.items() if k != "manifest"}))
         conn.commit()
         url = "/releases?" + urlencode({"message": "Release cadastrada.", "kind": "success"})
     except sqlite3.IntegrityError:
         conn.rollback()
         try: target.unlink()
         except OSError: pass
+        target.with_suffix(".zip.sig").unlink(missing_ok=True)
         url = "/releases?" + urlencode({"message": "Essa versão já existe.", "kind": "error"})
     finally:
         conn.close()
     return RedirectResponse(url, status_code=303)
+
+
+def validate_registered_release(conn, row, request=None):
+    if row["status"] == "rejected":
+        raise HTTPException(409, "REL_REJECTED: corrija a assinatura pelo painel ou cadastre nova versão.")
+    from deploy.release_validation import validate
+    try:
+        path = RELEASE_DIR / row["filename"]
+        evidence = validate(path, Path(str(path) + ".sig"), row["version"], row["channel"],
+                            DEPLOYMENT_ENVIRONMENT, APP_VERSION, UPLOAD_TEMP_DIR)
+        if evidence["sha256"] != row["sha256"]:
+            raise ValueError("REL_HASH: ZIP alterado após cadastro")
+        return evidence
+    except Exception as exc:
+        reason = str(exc).split(":", 1)[0]
+        if reason not in {"REL_CHANNEL", "REL_TRUST", "REL_SIGNATURE", "REL_SERVER_VERSION", "REL_HASH"}:
+            reason = "REL_STRUCTURE"
+        conn.execute("UPDATE player_releases SET status='rejected' WHERE id=?", (row["id"],))
+        conn.execute("UPDATE player_commands SET status='failed',completed_at=?,message='REL_REJECTED: release bloqueada' WHERE id IN (SELECT command_id FROM player_update_jobs WHERE release_id=?) AND status IN ('pending','dispatched','running')", (time.time(),row["id"]))
+        conn.execute("UPDATE player_update_jobs SET status='failed',updated_at=? WHERE release_id=? AND status='queued'",(time.time(),row["id"]))
+        audit_event(conn, request, "release.validation_rejected", "release", str(row["id"]), reason + ": " + type(exc).__name__)
+        conn.commit()
+        raise HTTPException(409, reason + ": release bloqueada. Consulte auditoria; corrija pelo painel e aprove novamente.") from exc
+
+
+@app.post("/releases/{release_id}/reject")
+def release_reject(request: Request, release_id: int):
+    require_role(request,"admin")
+    with closing(get_db()) as conn:
+        row=conn.execute("SELECT * FROM player_releases WHERE id=?",(release_id,)).fetchone()
+        if not row: raise HTTPException(404,"Release não encontrada")
+        conn.execute("UPDATE player_releases SET status='rejected' WHERE id=?",(release_id,))
+        conn.execute("UPDATE player_commands SET status='failed',completed_at=?,message='REL_REJECTED: rejeição administrativa' WHERE id IN (SELECT command_id FROM player_update_jobs WHERE release_id=?) AND status IN ('pending','dispatched','running')",(time.time(),release_id))
+        conn.execute("UPDATE player_update_jobs SET status='failed',updated_at=? WHERE release_id=? AND status='queued'",(time.time(),release_id))
+        audit_event(conn,request,"release.reject","release",str(release_id),"Artefatos preservados; novas entregas bloqueadas")
+        conn.commit()
+    return RedirectResponse("/releases",303)
+
+
+@app.post("/releases/{release_id}/signature")
+async def release_repair_signature(request: Request, release_id: int, signature: UploadFile = File(...)):
+    require_role(request,"admin")
+    from deploy.release_validation import validate
+    with closing(get_db()) as conn:
+        row=conn.execute("SELECT * FROM player_releases WHERE id=?",(release_id,)).fetchone()
+        if not row: raise HTTPException(404,"Release não encontrada")
+        if row["status"] not in {"draft","rejected"}: raise HTTPException(409,"Rejeite a release antes de corrigir; nova aprovação será obrigatória")
+        path=RELEASE_DIR/row["filename"]
+        candidate=UPLOAD_TEMP_DIR/("signature-"+uuid.uuid4().hex+".part")
+        try:
+            data=await signature.read(16385)
+            if not 1 <= len(data) <= 16384: raise ValueError("REL_SIGNATURE: tamanho inválido")
+            candidate.write_bytes(data)
+            evidence=validate(path,candidate,row["version"],row["channel"],DEPLOYMENT_ENVIRONMENT,APP_VERSION,UPLOAD_TEMP_DIR)
+            if evidence["sha256"] != row["sha256"]: raise ValueError("REL_HASH: ZIP modificado exige cadastro de nova versão")
+            old=Path(str(path)+".sig")
+            if old.exists(): shutil.copyfile(old,Path(str(old)+".evidence-"+uuid.uuid4().hex))
+            os.replace(candidate,old)
+            conn.execute("UPDATE player_releases SET status='draft' WHERE id=?",(release_id,))
+            audit_event(conn,request,"release.signature_repaired","release",str(release_id),json.dumps({k:v for k,v in evidence.items() if k!='manifest'}))
+            conn.commit()
+        except ValueError as exc:
+            audit_event(conn,request,"release.repair_rejected","release",str(release_id),"REL_SIGNATURE: par recusado")
+            conn.commit()
+            raise HTTPException(400,str(exc)) from exc
+        finally: candidate.unlink(missing_ok=True)
+    return RedirectResponse("/releases",303)
+
+
+@app.post("/releases/{release_id}/approve")
+def release_approve(request: Request, release_id: int):
+    require_role(request, "admin")
+    with closing(get_db()) as conn:
+        row = conn.execute("SELECT * FROM player_releases WHERE id=?", (release_id,)).fetchone()
+        if not row:
+            raise HTTPException(404, "Release não encontrada.")
+        validate_registered_release(conn, row, request)
+        conn.execute("UPDATE player_releases SET status='approved' WHERE id=?", (release_id,))
+        audit_event(conn, request, "release.approve", "release", row["version"], "Aprovada para autorização explícita por dispositivo")
+        conn.commit()
+    return RedirectResponse("/releases", status_code=303)
 
 
 @app.post("/releases/{release_id}/promote")
@@ -1757,6 +1912,9 @@ def release_promote(request: Request, release_id: int):
     row = conn.execute("SELECT * FROM player_releases WHERE id = ?", (release_id,)).fetchone()
     if not row:
         conn.close(); raise HTTPException(status_code=404, detail="Release não encontrada.")
+    if row["status"] not in {"approved","stable"}:
+        conn.close(); raise HTTPException(409,"REL_APPROVAL: aprovação obrigatória antes de recomendar")
+    validate_registered_release(conn, row, request)
     conn.execute("UPDATE player_releases SET status = 'stable', published_at = ? WHERE id = ?", (time.time(), release_id))
     conn.execute("UPDATE tv_monitor_settings SET recommended_player_version = ?, updated_at = ? WHERE id = 1", (row["version"], time.time()))
     audit_event(conn, request, "release.promote", "release", row["version"], "Definida como versão recomendada")
@@ -1917,6 +2075,15 @@ def content_for_media_path(conn, relative_path: str):
             )
         if normalized in candidates:
             return row
+    # A web edit must not revoke the immutable fallback in an older publication.
+    for publication in conn.execute("SELECT snapshot_json FROM playlist_publications UNION SELECT snapshot_json FROM playlist_publication_history"):
+        try:
+            items = json.loads(publication[0]).get("items", [])
+        except (ValueError, TypeError):
+            continue
+        for item in items:
+            if isinstance(item, dict) and item.get("content_type") == "web" and item.get("filename") == normalized:
+                return conn.execute("SELECT id,filename,pages_json,archived_at FROM contents WHERE id=?", (item.get("content_id"),)).fetchone()
     return None
 
 
@@ -2341,7 +2508,7 @@ def admin(request: Request):
         )
         if health in {"warning", "error", "offline"}:
             problem_tvs.append({"tv_id": tv["tv_id"], "name": tv["name"], "health": health, "reason": reason})
-    contents_total = sum(1 for r in conn.execute("SELECT id FROM contents WHERE content_type IN ('image','video') AND archived_at IS NULL") if can_access_content(conn, user, r["id"]))
+    contents_total = sum(1 for r in conn.execute("SELECT id FROM contents WHERE content_type IN ('image','video','web') AND archived_at IS NULL") if can_access_content(conn, user, r["id"]))
     playlists_total = sum(1 for r in conn.execute("SELECT id FROM playlists") if can_access_playlist(conn, user, r["id"]))
     schedules_total = sum(1 for r in conn.execute("SELECT tv_id FROM schedules") if r["tv_id"] in allowed)
     events_rows = conn.execute("SELECT * FROM tv_event_log ORDER BY created_at DESC LIMIT 10").fetchall() if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='tv_event_log'").fetchone() else []
@@ -2705,6 +2872,37 @@ async def upload_content(
 # =========================================================
 # PUBLICAÇÃO DIRETA (LEGADO)
 # =========================================================
+
+@app.post("/admin/web")
+def save_web_content(request: Request, name: str = Form(...), url: str = Form(...),
+                     fallback_id: int = Form(...), timeout: int = Form(10), content_id: int = Form(0)):
+    user = require_role(request, "editor")
+    validate_web_destination(url)
+    if not name.strip() or not 1 <= timeout <= 60:
+        raise HTTPException(400, "Nome e timeout de 1 a 60 segundos são obrigatórios.")
+    require_content_access(request, fallback_id)
+    if content_id:
+        require_content_access(request, content_id, "editor")
+    with closing(get_db()) as conn:
+        fallback = conn.execute("SELECT * FROM contents WHERE id=? AND content_type='image' AND archived_at IS NULL", (fallback_id,)).fetchone()
+        if not fallback:
+            raise HTTPException(400, "Selecione uma imagem ativa de contingência.")
+        if content_id and not conn.execute("SELECT 1 FROM contents WHERE id=? AND content_type='web'", (content_id,)).fetchone():
+            raise HTTPException(404, "Página web não encontrada.")
+        source = safe_media_path(fallback["filename"])
+        filename = "uploads/" + uuid.uuid4().hex + source.suffix
+        shutil.copyfile(source, safe_media_path(filename))
+        # Each web item owns an immutable fallback, independent of later image edits.
+        if content_id:
+            conn.execute("UPDATE contents SET name=?,web_url=?,web_timeout=?,filename=? WHERE id=?",
+                         (name.strip(), url, timeout, filename, content_id))
+        else:
+            content_id = conn.execute("INSERT INTO contents(name,filename,content_type,created_at,owner_user_id,web_url,web_timeout) VALUES(?,?,'web',?,?,?,?)",
+                                     (name.strip(), filename, time.time(), require_user(request)["id"], url, timeout)).lastrowid
+        audit_event(conn, request, "content.web.save", "content", str(content_id), "Página web e contingência")
+        conn.commit()
+    return RedirectResponse("/gallery", status_code=303)
+
 
 @app.post("/admin/publish")
 def publish_content(request: Request, ):
@@ -3727,6 +3925,9 @@ def heartbeat(
 
     conn = get_db()
     require_device_auth(request, conn, tv_id)
+    if data.get("browser_running") is True and sync_status == "ok" and player_version:
+        conn.execute("UPDATE tvs SET installation_state='online',installation_error=NULL WHERE tv_id=?", (tv_id,))
+
 
     exists = conn.execute(
         """
@@ -4405,7 +4606,7 @@ def player_cache_manifest(request: Request, tv_id: str):
             filename = item.get("filename")
             content_type = item.get("content_type")
 
-            if content_type == "video" and isinstance(filename, str):
+            if content_type in {"video", "web"} and isinstance(filename, str):
                 resources.add(media_url(filename))
 
             elif content_type == "image":
@@ -4487,6 +4688,7 @@ def player_content(request: Request, tv_id: str):
             except json.JSONDecodeError:
                 snapshot = {}
 
+            require_web_compatibility(conn, snapshot, [tv_id])
             playlist = snapshot_to_player_playlist(
                 snapshot,
                 archived_content_ids(conn)
@@ -4558,6 +4760,59 @@ def player_content(request: Request, tv_id: str):
 # COMANDOS REMOTOS / DEVICE TOKEN / PROVISIONAMENTO
 # =========================================================
 
+def release_command_args(conn, tv_id, rel):
+    validate_registered_release(conn, rel)
+    from player.player_release import compatible
+    runtime = conn.execute("SELECT payload_json FROM tv_runtime_status WHERE tv_id=?", (tv_id,)).fetchone()
+    telemetry = json.loads(runtime[0]) if runtime else {}
+    path = RELEASE_DIR / rel["filename"]
+    if not path.is_file() or sha256_path(path) != rel["sha256"]:
+        raise HTTPException(409, "Artefato ausente ou alterado.")
+    try:
+        with zipfile.ZipFile(path) as archive:
+            metadata = json.loads(archive.read("manifest.json"))
+        compatible(metadata, APP_VERSION, "linux", telemetry.get("architecture", "unknown"),
+                   tuple(map(int, telemetry.get("python_version", "0.0").split(".")[:2])))
+    except (ValueError, KeyError, zipfile.BadZipFile) as exc:
+        raise HTTPException(409, "Compatibilidade desconhecida/inválida: migração administrativa ou telemetria atualizada necessária.") from exc
+    if rel["status"] not in {"approved", "stable"}:
+        raise HTTPException(409, "Aprove a release antes de autorizar dispositivos.")
+    from player.player_release import version_key
+    for publication in conn.execute("SELECT snapshot_json FROM playlist_publications WHERE playlist_id IN (SELECT playlist_id FROM tv_playlists WHERE tv_id=? UNION SELECT playlist_id FROM schedules WHERE tv_id=?)", (tv_id, tv_id)):
+        if any(i.get("content_type") == "web" for i in json.loads(publication[0]).get("items", [])) and version_key(rel["version"]) < version_key("3.3.0-rc.1"):
+            raise HTTPException(409, "Publique e sincronize uma playlist sem web antes de fazer downgrade.")
+    args = {
+        "version": rel["version"],
+        "url": f"/api/player/{tv_id}/release/{rel['filename']}",
+        "sha256": rel["sha256"],
+        "filename": rel["filename"],
+        "signature_url": f"/api/player/{tv_id}/release/{rel['filename']}.sig" if (RELEASE_DIR / (rel["filename"] + ".sig")).is_file() else "",
+    }
+    return args
+
+
+@app.post("/releases/{release_id}/deploy")
+def deploy_release_group(request: Request, release_id: int, tv_ids: list[str] = Form(...)):
+    require_role(request, "admin")
+    if not tv_ids or len(tv_ids) > 500:
+        raise HTTPException(400, "Selecione de 1 a 500 dispositivos.")
+    with closing(get_db()) as conn:
+        rel = conn.execute("SELECT * FROM player_releases WHERE id=?", (release_id,)).fetchone()
+        if not rel:
+            raise HTTPException(404, "Release não encontrada.")
+        targets = sorted(set(tv_ids))
+        prepared = []
+        for tv_id in targets:
+            require_tv_access(request, tv_id, "operator")
+            prepared.append((tv_id, release_command_args(conn, tv_id, rel)))
+        for tv_id, args in prepared:
+            command_id = enqueue_player_command(conn, request, tv_id, "update_player", args)
+            conn.execute("INSERT INTO player_update_jobs(release_id,tv_id,command_id,status,created_at,updated_at) VALUES(?,?,?,'queued',?,?)",
+                         (release_id, tv_id, command_id, time.time(), time.time()))
+        conn.commit()
+    return RedirectResponse("/releases", status_code=303)
+
+
 @app.post("/players/{tv_id}/command")
 def player_command(
     request: Request,
@@ -4580,12 +4835,7 @@ def player_command(
         rel = conn.execute("SELECT * FROM player_releases WHERE id = ?", (release_id,)).fetchone()
         if not rel:
             conn.close(); raise HTTPException(status_code=404, detail="Release não encontrada.")
-        args = {
-            "version": rel["version"],
-            "url": f"/api/player/{tv_id}/release/{rel['filename']}",
-            "sha256": rel["sha256"],
-            "filename": rel["filename"],
-        }
+        args = release_command_args(conn, tv_id, rel)
     allowed = {"sync_now", "restart_browser", "restart_player", "clear_cache", "diagnose", "update_player", "reboot"}
     if command not in allowed:
         conn.close(); raise HTTPException(status_code=400, detail="Comando inválido.")
@@ -4625,6 +4875,8 @@ def rotate_device_token(request: Request, tv_id: str):
 @app.post("/players/{tv_id}/provision-code", response_class=HTMLResponse)
 def generate_provision_code(request: Request, tv_id: str):
     require_role(request, "admin")
+    if request.url.scheme != "https" and not LAB_HTTP_ENABLED:
+        raise HTTPException(403, "TRANSPORT_TLS: HTTPS obrigatório; HTTP somente em LAB explícito")
     tv_id = tv_id.strip().upper()
     code = f"{secrets.randbelow(10000):04d}-{secrets.token_hex(2).upper()}"
     expires_at = time.time() + 3600
@@ -4633,16 +4885,29 @@ def generate_provision_code(request: Request, tv_id: str):
     if not row:
         conn.close(); raise HTTPException(status_code=404, detail="TV não encontrada.")
     conn.execute(
-        "UPDATE tvs SET provision_code_hash = ?, provision_code_expires_at = ? WHERE tv_id = ?",
+        "UPDATE tvs SET provision_code_hash = ?, provision_code_expires_at = ?, installation_state='code_ready',installation_error=NULL WHERE tv_id = ?",
         (hash_token(code), expires_at, tv_id),
     )
     audit_event(conn, request, "device.provision_code", "tv", tv_id, "Código de provisionamento gerado")
     conn.commit(); conn.close()
-    server_base = str(request.base_url).rstrip("/")
-    installer_command = (
-        f"curl -fsSL {server_base}/bootstrap/install.sh | "
-        f"bash -s -- --server {server_base} --tv-id {tv_id} --code {code}"
-    )
+    try:
+        server_base = PLAYER_SERVER_BASE or device_base(str(request.base_url).rstrip("/"))
+    except ValueError:
+        server_base = None
+    installer_command = None
+    if server_base and server_base.startswith("http:") and LAB_HTTP_ENABLED:
+        installer_command = ('bash ./bootstrap/install_player.sh --server ' + shlex.quote(server_base)
+                             + ' --tv-id ' + shlex.quote(tv_id) + ' --lab-http')
+    elif server_base and server_base.startswith("https:"):
+        # Download first so the script retains terminal stdin for the hidden prompt.
+        # Quote even panel-derived values; never place the one-time code in argv.
+        installer_command = (
+            '( umask 077; installer=$(mktemp) && trap \'rm -f "$installer"\' EXIT && '
+            'curl --proto \'=https\' --tlsv1.2 -fsS --output "$installer" -- '
+            + shlex.quote(server_base + "/bootstrap/install.sh")
+            + ' && bash "$installer" --server ' + shlex.quote(server_base)
+            + ' --tv-id ' + shlex.quote(tv_id) + ' )'
+        )
     return templates.TemplateResponse(request=request, name="provision_code.html", context={
         "app_version": APP_VERSION,
         "tv_id": tv_id,
@@ -4655,16 +4920,48 @@ def generate_provision_code(request: Request, tv_id: str):
 
 @app.post("/api/player/provision")
 def api_player_provision(request: Request, data: dict):
+    if data.get("lab_http") is True and not LAB_HTTP_ENABLED:
+        raise HTTPException(403, "Modo HTTP de laboratório não autorizado neste servidor.")
+    if request.url.scheme != "https" and not (LAB_HTTP_ENABLED and data.get("lab_http") is True):
+        raise HTTPException(403, "HTTP exige habilitação explícita no servidor e no instalador.")
     tv_id = str(data.get("tv_id") or "").strip().upper()
     code = str(data.get("code") or "").strip()
     if not tv_id or not code:
         raise HTTPException(status_code=400, detail="tv_id e code são obrigatórios.")
     conn = get_db()
+    conn.execute("BEGIN IMMEDIATE")
     row = conn.execute("SELECT * FROM tvs WHERE tv_id = ?", (tv_id,)).fetchone()
     if not row or not row["provision_code_hash"] or float(row["provision_code_expires_at"] or 0) < time.time():
-        conn.close(); raise HTTPException(status_code=401, detail="Código inválido ou expirado.")
+        conn.close(); raise HTTPException(status_code=401, detail="PROV_CODE: código expirado/consumido; gere nova tentativa pelo painel")
     if not hmac.compare_digest(hash_token(code), row["provision_code_hash"]):
-        conn.close(); raise HTTPException(status_code=401, detail="Código inválido.")
+        conn.close(); raise HTTPException(status_code=401, detail="PROV_CODE: código inválido")
+    settings = conn.execute(
+        "SELECT recommended_player_version FROM tv_monitor_settings WHERE id = 1"
+    ).fetchone()
+    recommended_version = str(settings["recommended_player_version"] or "") if settings else ""
+    release = None
+    if recommended_version:
+        release = conn.execute(
+            "SELECT * FROM player_releases WHERE version = ? AND status IN ('approved','stable') ORDER BY id DESC LIMIT 1",
+            (recommended_version,),
+        ).fetchone()
+    if not release:
+        release = conn.execute(
+            "SELECT * FROM player_releases WHERE status = 'stable' ORDER BY published_at DESC, created_at DESC LIMIT 1"
+        ).fetchone()
+
+    try:
+        if not release:
+            raise HTTPException(409, "PROV_RELEASE: aprove/recomende uma release válida antes de consumir o código")
+        evidence = validate_registered_release(conn, release)
+        from player.player_release import compatible
+        compatible(evidence["manifest"], APP_VERSION, "linux", str(data.get("architecture") or "unknown"),
+                   tuple(map(int, str(data.get("python_version") or "0.0").split(".")[:2])))
+    except Exception as exc:
+        conn.rollback(); conn.close()
+        if isinstance(exc, HTTPException): raise
+        raise HTTPException(409, "PROV_COMPAT: arquitetura/Python incompatível ou não informado") from exc
+
     # Um novo provisionamento representa uma nova sessão lógica do dispositivo.
     # Comandos antigos (principalmente update_player) não podem sobreviver à troca
     # de token, pois poderiam ser executados pelo player recém-instalado e até
@@ -4694,26 +4991,11 @@ def api_player_provision(request: Request, data: dict):
         """
         UPDATE tvs
         SET device_token_hash = ?, device_token_last_rotated_at = ?, provision_code_hash = NULL,
-            provision_code_expires_at = NULL, enrolled_at = COALESCE(enrolled_at, ?)
+            provision_code_expires_at = NULL, enrolled_at = COALESCE(enrolled_at, ?), installation_state = 'credential_issued', installation_error = NULL
         WHERE tv_id = ?
         """,
         (hash_token(token), time.time(), time.time(), tv_id),
     )
-    settings = conn.execute(
-        "SELECT recommended_player_version FROM tv_monitor_settings WHERE id = 1"
-    ).fetchone()
-    recommended_version = str(settings["recommended_player_version"] or "") if settings else ""
-    release = None
-    if recommended_version:
-        release = conn.execute(
-            "SELECT * FROM player_releases WHERE version = ? ORDER BY id DESC LIMIT 1",
-            (recommended_version,),
-        ).fetchone()
-    if not release:
-        release = conn.execute(
-            "SELECT * FROM player_releases WHERE status = 'stable' ORDER BY published_at DESC, created_at DESC LIMIT 1"
-        ).fetchone()
-
     audit_event(conn, None, "device.provision", "tv", tv_id, "Player provisionado por código")
     conn.commit()
     response = {
@@ -4729,6 +5011,7 @@ def api_player_provision(request: Request, data: dict):
             "filename": release["filename"],
             "sha256": release["sha256"],
             "url": f"/api/player/{tv_id}/release/{release['filename']}",
+            "signature_url": f"/api/player/{tv_id}/release/{release['filename']}.sig" if (RELEASE_DIR / (release['filename'] + '.sig')).is_file() else "",
         }
     conn.close()
     return response
@@ -4770,18 +5053,24 @@ def api_player_command_ack(request: Request, tv_id: str, command_id: int, data: 
     message = str(data.get("message") or "")[:1000]
     result_json = json.dumps(data.get("result") or {}, ensure_ascii=False)
     completed_at = time.time() if status in {"done", "failed"} else None
-    conn.execute(
+    changed = conn.execute(
         """
         UPDATE player_commands
         SET status = ?, progress = ?, message = ?, result_json = ?, completed_at = COALESCE(?, completed_at)
-        WHERE id = ? AND tv_id = ?
+        WHERE id = ? AND tv_id = ? AND status IN ('pending', 'dispatched', 'running')
         """,
         (status, progress, message, result_json, completed_at, command_id, tv_id),
     )
+    if changed.rowcount != 1:
+        existing = conn.execute("SELECT status FROM player_commands WHERE id=? AND tv_id=?", (command_id, tv_id)).fetchone()
+        conn.rollback(); conn.close()
+        if existing is None:
+            raise HTTPException(404, "Comando não encontrado para este dispositivo.")
+        raise HTTPException(409, "Comando já encerrado ou cancelado; confirmação ignorada.")
     if status in {"done", "failed"}:
         conn.execute(
-            "UPDATE player_update_jobs SET status = ?, updated_at = ? WHERE command_id = ?",
-            ("completed" if status == "done" else "failed", time.time(), command_id),
+            "UPDATE player_update_jobs SET status = ?, updated_at = ? WHERE command_id = ? AND tv_id = ?",
+            ("completed" if status == "done" else "failed", time.time(), command_id, tv_id),
         )
     conn.commit(); conn.close()
     return {"status": "ok", "server_time": time.time()}
@@ -4803,22 +5092,45 @@ def bootstrap_install_script():
 @app.get("/api/player/{tv_id}/release/{filename}")
 def api_player_release_download(request: Request, tv_id: str, filename: str):
     tv_id = tv_id.strip().upper()
-    conn = get_db(); require_device_auth(request, conn, tv_id); conn.close()
+    conn = get_db(); require_device_auth(request, conn, tv_id)
+    try: return verified_release_response(conn,request,filename)
+    finally: conn.close()
+
+
+def verified_release_response(conn, request, filename):
     safe = Path(filename).name
+    base = safe[:-4] if safe.endswith(".sig") else safe
+    row = conn.execute("SELECT * FROM player_releases WHERE filename=?",(base,)).fetchone()
+    if not row or row["status"] not in {"approved","stable"}:
+        raise HTTPException(409,"REL_APPROVAL: release não autorizada para download")
+    evidence = validate_registered_release(conn,row,request)
     path = RELEASE_DIR / safe
-    if not path.exists() or not path.is_file():
-        raise HTTPException(status_code=404, detail="Release não encontrada.")
-    return Response(content=path.read_bytes(), media_type="application/zip", headers={"Content-Disposition": f'attachment; filename="{safe}"'})
+    payload = path.read_bytes()
+    if hashlib.sha256(payload).hexdigest() != evidence["signature_sha256" if safe.endswith(".sig") else "sha256"]:
+        raise HTTPException(409,"REL_RACE: artefato mudou durante leitura")
+    return Response(content=payload, media_type="application/octet-stream" if safe.endswith(".sig") else "application/zip", headers={"Content-Disposition": f'attachment; filename="{safe}"'})
 
 @app.get("/releases/files/{filename}")
 def download_release(request: Request, filename: str):
     # Pode ser acessado pelo player com token; mantemos a validação do token nas APIs de comando.
     require_role(request, "admin")
-    safe = Path(filename).name
-    path = RELEASE_DIR / safe
-    if not path.exists() or not path.is_file():
-        raise HTTPException(status_code=404, detail="Release não encontrada.")
-    return Response(content=path.read_bytes(), media_type="application/zip", headers={"Content-Disposition": f'attachment; filename="{safe}"'})
+    with closing(get_db()) as conn:
+        return verified_release_response(conn,request,filename)
+
+
+@app.post("/api/player/{tv_id}/installation")
+def installation_status(request: Request, tv_id: str, data: dict):
+    with closing(get_db()) as conn:
+        require_device_auth(request,conn,tv_id)
+        state=data.get("state")
+        error=data.get("error")
+        allowed={"INSTALL_NETWORK","INSTALL_SIGNATURE","INSTALL_HASH","INSTALL_SYSTEMD","INSTALL_DEPLOY","INSTALL_PREFLIGHT","INSTALL_PROVISION"}
+        if state not in {"failed","installed"} or (error is not None and error not in allowed):
+            raise HTTPException(400,"INSTALL_STATUS: estado/código inválido")
+        conn.execute("UPDATE tvs SET installation_state=?,installation_error=? WHERE tv_id=?",(state,error,tv_id.upper()))
+        audit_event(conn,None,"device.installation","tv",tv_id,state+":"+str(error or ""))
+        conn.commit()
+    return {"status":"ok"}
 
 
 # =========================================================
@@ -4911,7 +5223,7 @@ def gallery_page(
     contents = []
 
     for row in rows:
-        legacy_format = row["content_type"] not in {"image", "video"}
+        legacy_format = row["content_type"] not in {"image", "video", "web"}
         if legacy_format:
             try:
                 legacy_size = safe_media_path(row["filename"]).stat().st_size
@@ -4922,6 +5234,8 @@ def gallery_page(
                 "validation_status": "warning",
                 "validation_message": "Formato legado não suportado; o arquivo não será reproduzido.",
             }
+        elif row["content_type"] == "web":
+            metadata = {"validation_status": "warning", "validation_message": "Página externa: prévia mostra a contingência; renderização depende do destino."}
         else:
             metadata = ensure_content_metadata(
                 conn,
@@ -5282,7 +5596,7 @@ def add_playlist_items(request: Request,
         if not content:
             continue
 
-        if content["content_type"] not in {"image", "video"}:
+        if content["content_type"] not in {"image", "video", "web"}:
             continue
         require_content_access(request, content_id)
 
@@ -5505,7 +5819,7 @@ def add_playlist_item(request: Request,
         SELECT id, content_type
         FROM contents
         WHERE id = ?
-        AND content_type IN ('image', 'video')
+        AND content_type IN ('image', 'video', 'web')
         AND archived_at IS NULL
         """,
         (content_id,)
@@ -5919,7 +6233,7 @@ def preview_playlist(
         INNER JOIN contents
             ON playlist_items.content_id = contents.id
         WHERE playlist_items.playlist_id = ?
-        AND contents.content_type IN ('image', 'video')
+        AND contents.content_type IN ('image', 'video', 'web')
         AND contents.archived_at IS NULL
         ORDER BY playlist_items.position
     """, (
@@ -5966,6 +6280,7 @@ def playlist_publish_summary(request: Request, playlist_id: int):
     draft = build_playlist_snapshot(conn, playlist_id)
     if not draft:
         conn.close(); raise HTTPException(status_code=404, detail="Playlist não encontrada.")
+    require_web_compatibility(conn, draft, playlist_tv_ids(conn, playlist_id))
     current = conn.execute("SELECT version, snapshot_json FROM playlist_publications WHERE playlist_id = ?", (playlist_id,)).fetchone()
     if current:
         try: old = json.loads(current["snapshot_json"] or "{}")
@@ -5988,6 +6303,7 @@ def publish_playlist_draft(request: Request, playlist_id: int):
         conn.close(); raise HTTPException(status_code=404, detail="Playlist não encontrada.")
     if not snapshot.get("items"):
         conn.close(); raise HTTPException(status_code=400, detail="Adicione pelo menos um conteúdo antes de publicar.")
+    require_web_compatibility(conn, snapshot, playlist_tv_ids(conn, playlist_id))
     current = conn.execute("SELECT version, snapshot_json FROM playlist_publications WHERE playlist_id = ?", (playlist_id,)).fetchone()
     if current:
         try: current_snapshot = json.loads(current["snapshot_json"] or "{}")
@@ -6031,8 +6347,15 @@ def restore_playlist_version(request: Request, playlist_id: int, version: int):
     for position, item in enumerate(snapshot.get("items", []), start=1):
         if not isinstance(item, dict): continue
         content_id = item.get("content_id")
-        content = conn.execute("SELECT id FROM contents WHERE id = ?", (content_id,)).fetchone()
+        content = conn.execute("SELECT * FROM contents WHERE id = ?", (content_id,)).fetchone()
         if not content: continue
+        if item.get("content_type") == "web" and (content["web_url"] != item.get("web_url") or content["filename"] != item.get("filename") or content["web_timeout"] != item.get("web_timeout")):
+            validate_web_destination(item.get("web_url"))
+            source = safe_media_path(item["filename"])
+            filename = "uploads/" + uuid.uuid4().hex + source.suffix
+            shutil.copyfile(source, safe_media_path(filename))
+            content_id = conn.execute("INSERT INTO contents(name,filename,content_type,created_at,owner_user_id,web_url,web_timeout) VALUES(?,?,'web',?,?,?,?)",
+                (item.get("content_name") or "Página restaurada", filename, time.time(), require_user(request)["id"], item["web_url"], item.get("web_timeout") or 10)).lastrowid
         conn.execute(
             "INSERT INTO playlist_items (playlist_id, content_id, position, duration_sec) VALUES (?, ?, ?, ?)",
             (playlist_id, content_id, position, max(1, min(3600, int(item.get("duration_sec") or 10))))
@@ -6084,6 +6407,9 @@ def assign_playlist_to_tv(request: Request,
             status_code=404,
             detail="TV não encontrada ou playlist ainda não publicada."
         )
+
+    publication = conn.execute("SELECT snapshot_json FROM playlist_publications WHERE playlist_id=?", (playlist_id,)).fetchone()
+    require_web_compatibility(conn, json.loads(publication[0]), [tv_id])
 
     conn.execute(
         """
@@ -6522,6 +6848,8 @@ def create_schedule(request: Request,
     if not tv or not playlist:
         conn.close(); raise HTTPException(status_code=404, detail="TV ou playlist publicada não encontrada.")
     existing = conn.execute("SELECT * FROM schedules WHERE tv_id = ? AND enabled = 1", (tv_id,)).fetchall()
+    publication = conn.execute("SELECT snapshot_json FROM playlist_publications WHERE playlist_id=?", (playlist_id,)).fetchone()
+    require_web_compatibility(conn, json.loads(publication[0]), [tv_id])
     conflicts = [row for row in existing if schedules_overlap(day_of_week, start_time, end_time, row["day_of_week"], row["start_time"], row["end_time"])]
     if conflicts:
         conn.close()
@@ -6544,6 +6872,8 @@ def toggle_schedule(request: Request, schedule_id: int):
         conn.close(); raise HTTPException(status_code=404, detail="Agendamento não encontrado.")
     new_value = 0 if row["enabled"] else 1
     if new_value:
+        publication = conn.execute("SELECT snapshot_json FROM playlist_publications WHERE playlist_id=?", (row["playlist_id"],)).fetchone()
+        require_web_compatibility(conn, json.loads(publication[0]), [row["tv_id"]])
         existing = conn.execute("SELECT * FROM schedules WHERE tv_id=? AND enabled=1 AND id<>?", (row["tv_id"], schedule_id)).fetchall()
         if any(schedules_overlap(row["day_of_week"], row["start_time"], row["end_time"], other["day_of_week"], other["start_time"], other["end_time"]) for other in existing):
             conn.close()

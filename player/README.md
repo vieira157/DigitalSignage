@@ -12,7 +12,7 @@ Esta pasta versiona o código-fonte do **Player** executado no **Dispositivo** R
 - `install_player.sh`: provisionamento inicial e instalação do pacote validado.
 - `scripts/apply_services.sh`: instala e habilita os serviços/timer Linux.
 - `services/`: serviço de usuário do Player, serviço/timer de sistema do watchdog e `player.env.example`.
-- `manifest.json`: modelo da candidata **3.2.3-rc.1**, alinhado ao código; hashes são preenchidos pelo build.
+- `manifest.json`: modelo da candidata **3.3.0-rc.3**, alinhado ao código; hashes são preenchidos pelo build.
 - `player_files.json` e `player_release.py`: catálogo central e motor de release, instalação e recuperação.
 
 Os módulos Python copiados usam somente a biblioteca padrão. No Dispositivo, o fluxo existente exige Python 3 compatível com anotações `dict | None` (3.10+), Firefox, systemd de sistema e de usuário, `curl`, `sudo`, utilitários de rede (`ip`, `ping`; NetworkManager/`nmcli` ou `wpa_cli` quando disponíveis) e sessão gráfica funcional. O instalador também usa ferramentas POSIX comuns. Nenhum `requirements.txt` foi criado porque não há dependência Python de terceiros confirmada.

@@ -191,7 +191,7 @@ def test_offline_duration_ends_on_communication_even_with_warning(ds, recovery):
     assert duration == ds.format_event_duration(60)
 
 
-async def asgi_get(app, path, cookie=None):
+async def asgi_get(app, path, cookie=None, scheme="http"):
     """Exercise routing/middleware without adding an HTTP test dependency."""
     messages = []
     waiting = asyncio.Event()
@@ -210,7 +210,7 @@ async def asgi_get(app, path, cookie=None):
 
     headers = [(b"cookie", cookie.encode())] if cookie else []
     await app({"type": "http", "asgi": {"version": "3.0", "spec_version": "2.4"}, "http_version": "1.1",
-               "method": "GET", "scheme": "http", "path": path, "raw_path": path.encode(),
+               "method": "GET", "scheme": scheme, "path": path, "raw_path": path.encode(),
                "query_string": b"", "root_path": "", "headers": headers, "server": ("testserver", 80),
                "client": ("127.0.0.1", 1)}, receive, send)
     return next(m["status"] for m in messages if m["type"] == "http.response.start"), b"".join(m.get("body", b"") for m in messages)
@@ -226,7 +226,11 @@ def test_actual_routes_and_auth_middleware(ds):
         conn.close()
         cookie = f"{ds.SESSION_COOKIE_NAME}={token}"
         for path in ("/admin", "/players", "/players/VERSION-A", "/api/tvs/status"):
-            code, body = asyncio.run(asgi_get(ds.app, path, cookie))
+            if path.startswith("/api/"):
+                # Sensitive APIs must be exercised over HTTPS in production-mode fixtures.
+                code, body = asyncio.run(asgi_get(ds.app, path, cookie, scheme="https"))
+            else:
+                code, body = asyncio.run(asgi_get(ds.app, path, cookie))
             assert code == 200, (path, body)
             if path == "/api/tvs/status":
                 data = json.loads(body)
