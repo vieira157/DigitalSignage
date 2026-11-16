@@ -11,6 +11,8 @@ import json
 import os
 import sys
 import threading
+import urllib.error
+import urllib.parse
 import urllib.request
 from http.server import ThreadingHTTPServer
 from pathlib import Path
@@ -48,7 +50,9 @@ class Runtime:
         (tmp / "xdg").mkdir()
         for key, value in {"DS_AB_ROOT": str(self.layout.opt_root), "DS_DATA_DIR": str(self.data),
                            "DS_SERVER_BASE": "", "DS_TV_ID": "TV-LAB01", "DISPLAY": ":97",
-                           "XDG_RUNTIME_DIR": str(tmp / "xdg"), "INVOCATION_ID": "inv-test"}.items():
+                           "XDG_RUNTIME_DIR": str(tmp / "xdg"), "INVOCATION_ID": "inv-test",
+                           # Port of its own: never confuse an installed Player's browser with this one.
+                           "DS_LOCAL_PORT": "18799"}.items():
             monkeypatch.setenv(key, value)
         monkeypatch.delenv("WAYLAND_DISPLAY", raising=False)
         entry = (self.layout.current if self.symlinks else self.layout.releases / A) / "local_player.py"
@@ -310,3 +314,116 @@ def test_firefox_process_is_recognized(rt, tmp_path, monkeypatch):
     real_path = rt.mod.Path
     monkeypatch.setattr(rt.mod, "Path", lambda p, *a: real_path(proc) if p == "/proc" else real_path(p, *a))
     assert rt.mod.signage_chromium_pids() == [123]
+
+
+# web content (display only) ------------------------------------------------
+class _Site:
+    """Local HTTP site; ``headers`` lets a test emulate frame-blocking sites."""
+
+    def __init__(self, headers=None, redirect=None):
+        from http.server import BaseHTTPRequestHandler
+        outer = self
+        self.headers, self.redirect = headers or {}, redirect
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def do_GET(self):
+                if outer.redirect:
+                    self.send_response(302)
+                    self.send_header("Location", outer.redirect)
+                    self.end_headers()
+                    return
+                body = b"<html><body>site</body></html>"
+                self.send_response(200)
+                for key, value in outer.headers.items():
+                    self.send_header(key, value)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        self.httpd = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.url = f"http://127.0.0.1:{self.httpd.server_address[1]}/"
+        threading.Thread(target=self.httpd.serve_forever, daemon=True).start()
+
+    def close(self):
+        self.httpd.shutdown()
+
+
+def _web_state(*urls):
+    return {"playlist": [{"content": {"content_type": "web", "web_url": u, "web_timeout": 5}} for u in urls]}
+
+
+@pytest.mark.parametrize("url", ["javascript:alert(1)", "file:///etc/passwd", "http://user:pw@host/",
+                                 "http://host/#x", "http://ho st/", "ftp://host/", None, "http://" + "a" * 3000])
+def test_invalid_web_urls_are_refused(rt, url):
+    with pytest.raises(ValueError):
+        rt.mod.web_origin(url)
+
+
+def test_web_origins_come_from_synced_playlist(rt, monkeypatch):
+    state = _web_state("http://10.4.250.83:82/", "https://example.com/a?b=1", "javascript:bad")
+    assert rt.mod.allowed_web_origins(state) == {"http://10.4.250.83:82", "https://example.com:443"}
+    assert rt.mod.frame_policy(state) == ("frame-src http://10.4.250.83:82 https://example.com:443; "
+                                          "object-src 'none'; base-uri 'none'")
+    assert rt.mod.frame_policy({}) .startswith("frame-src 'none';")
+    monkeypatch.setenv("DS_WEB_ALLOWED_ORIGINS", "http://10.4.250.83:82")
+    assert rt.mod.allowed_web_origins(state) == {"http://10.4.250.83:82"}   # device restriction
+
+
+def test_sync_refuses_invalid_web_item(rt):
+    with pytest.raises(ValueError):
+        rt.mod.rewrite_urls_to_local(_web_state("javascript:alert(1)"))
+    assert rt.mod.rewrite_urls_to_local(_web_state("http://10.4.250.83:82/"))["playlist"]
+
+
+def test_web_probe_and_csp_over_real_http(rt):
+    ok, blocked = _Site(), _Site(headers={"X-Frame-Options": "DENY"})
+    elsewhere = _Site(redirect="http://203.0.113.9:81/")
+    server, worker = rt.serve()
+    try:
+        rt.mod.current_state = _web_state(ok.url, blocked.url, elsewhere.url)
+
+        def probe(url):
+            status, body = rt.get("/web-probe?url=" + urllib.parse.quote(url, safe=""))
+            return status, json.loads(body)
+
+        assert probe(ok.url) == (200, {"status": "accessible", "url": ok.url})
+        assert probe(blocked.url) == (200, {"status": "blocked"})
+        assert probe(elsewhere.url) == (200, {"status": "unavailable"})   # redirect outside playlist
+        try:
+            rt.get("/web-probe?url=" + urllib.parse.quote("http://203.0.113.9:81/", safe=""))
+            raise AssertionError("arbitrary URL must be refused")
+        except urllib.error.HTTPError as exc:
+            assert exc.code == 403
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        with opener.open(rt.base + "/", timeout=5) as response:
+            policy = response.headers["Content-Security-Policy"]
+        assert rt.mod.web_origin(ok.url) in policy and "object-src 'none'" in policy
+    finally:
+        rt.stop(server, worker)
+        for site in (ok, blocked, elsewhere):
+            site.close()
+
+
+def test_new_web_origin_restarts_browser_after_sync(rt, monkeypatch):
+    rt.mod.prepare_runtime()
+    restarts = []
+    monkeypatch.setattr(rt.mod, "browser_running", lambda: True)
+    monkeypatch.setattr(rt.mod, "restart_browser", lambda reason: restarts.append(reason))
+    data = _web_state("http://10.4.250.83:82/")
+    monkeypatch.setattr(rt.mod, "fetch_json", lambda url: data if not url.endswith("/cache-manifest") else {})
+    monkeypatch.setattr(rt.mod, "SERVER_BASE", "http://192.0.2.1:8000")
+    rt.mod.served_web_origins.clear()
+    assert rt.mod.sync_once() is True
+    assert restarts == ["nova origem web: http://10.4.250.83:82"]
+    rt.mod.served_web_origins.update({"http://10.4.250.83:82"})   # page reloaded with new CSP
+    assert rt.mod.sync_once() is True and len(restarts) == 1
+
+
+def test_page_renders_web_items():
+    page = (sup.RUNTIME_SRC / "player_local.html").read_text(encoding="utf-8")
+    assert 'content.content_type === "web"' in page and "function renderWeb(" in page
+    assert 'setAttribute("sandbox", "allow-scripts allow-same-origin")' in page
+    assert page.count("if (webCleanup) { webCleanup(); webCleanup = null; }") == 2

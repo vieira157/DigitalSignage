@@ -514,6 +514,88 @@ def collect_urls(data: object) -> set[str]:
     return urls
 
 
+# ============================================================
+# CONTEÚDO WEB (somente exibição)
+# A lista de origens permitidas vem da playlist sincronizada, que o servidor
+# já validou contra DS_WEB_ALLOWED_ORIGINS. Se DS_WEB_ALLOWED_ORIGINS também
+# estiver no player.env, ela restringe ainda mais.
+# ============================================================
+
+def web_origin(url) -> str:
+    if not isinstance(url, str) or len(url) > 2048 or any(ord(c) < 33 for c in url) or "\\" in url:
+        raise ValueError("URL web inválida")
+    parsed = urllib.parse.urlsplit(url)
+    if (parsed.scheme not in {"http", "https"} or not parsed.hostname
+            or parsed.username or parsed.password or parsed.fragment):
+        raise ValueError("URL web exige HTTP(S), sem credenciais nem fragmento")
+    host = parsed.hostname.encode("idna").decode("ascii").lower()
+    if any(c not in "abcdefghijklmnopqrstuvwxyz0123456789.-" for c in host):
+        raise ValueError("Host web inválido")
+    port = parsed.port or (443 if parsed.scheme == "https" else 80)
+    return f"{parsed.scheme}://{host}:{port}"
+
+
+def device_web_restriction() -> set[str] | None:
+    values = [v.strip() for v in os.getenv("DS_WEB_ALLOWED_ORIGINS", "").split(",") if v.strip()]
+    return {web_origin(v) for v in values} if values else None
+
+
+def state_web_items(state) -> dict:
+    """{web_url: timeout} dos itens web da playlist local."""
+    items = {}
+    playlist = state.get("playlist") if isinstance(state, dict) else None
+    for item in playlist if isinstance(playlist, list) else []:
+        content = item.get("content") if isinstance(item, dict) else None
+        if isinstance(content, dict) and content.get("content_type") == "web":
+            items[content.get("web_url")] = content.get("web_timeout") or 10
+    return items
+
+
+def allowed_web_origins(state) -> set[str]:
+    origins = set()
+    for url in state_web_items(state):
+        try:
+            origins.add(web_origin(url))
+        except ValueError:
+            continue
+    restriction = device_web_restriction()
+    return origins if restriction is None else origins & restriction
+
+
+def frame_policy(state) -> str:
+    return ("frame-src " + (" ".join(sorted(allowed_web_origins(state))) or "'none'")
+            + "; object-src 'none'; base-uri 'none'")
+
+
+def web_probe(url: str, timeout: float, allowed: set[str]) -> dict:
+    """Verifica se a página pode ser exibida. Sem proxy e sem credenciais do dispositivo."""
+    if web_origin(url) not in allowed:
+        return {"status": "blocked"}
+
+    class Redirect(urllib.request.HTTPRedirectHandler):
+        def redirect_request(self, req, fp, code, msg, headers, newurl):
+            if web_origin(newurl) not in allowed:
+                raise ValueError("redirect para origem não permitida")
+            return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), Redirect())
+    try:
+        request = urllib.request.Request(url, headers={"User-Agent": "DigitalSignageWebProbe/1"})
+        with opener.open(request, timeout=timeout) as response:
+            if response.headers.get("X-Frame-Options", "").lower() in {"deny", "sameorigin"}:
+                return {"status": "blocked"}
+            for directive in response.headers.get("Content-Security-Policy", "").lower().split(";"):
+                words = directive.split()
+                if words and words[0] == "frame-ancestors" and "*" not in words[1:]:
+                    return {"status": "blocked"}
+            return {"status": "accessible", "url": response.url}
+    except Exception:
+        return {"status": "unavailable"}
+
+
+served_web_origins: set[str] = set()
+
+
 def rewrite_urls_to_local(data: dict) -> dict:
     cloned = json.loads(
         json.dumps(data, ensure_ascii=False)
@@ -532,6 +614,9 @@ def rewrite_urls_to_local(data: dict) -> dict:
 
         if not isinstance(content, dict):
             continue
+
+        if content.get("content_type") == "web":
+            web_origin(content.get("web_url"))  # URL inválida: sync falha e mantém a anterior
 
         url = content.get("url")
 
@@ -783,6 +868,12 @@ def sync_once() -> bool:
             last_sync_fingerprint = fingerprint
 
         removed = cleanup_orphan_cache(resources)
+
+        # A página carregada só pode embutir as origens da sua própria CSP:
+        # um site novo na playlist exige recarregar o navegador.
+        new_origins = allowed_web_origins(local_state) - served_web_origins
+        if new_origins and browser_running():
+            restart_browser("nova origem web: " + ", ".join(sorted(new_origins)))
 
         print(
             f"[SYNC] OK · revision={player_data.get('revision')} "
@@ -1872,6 +1963,14 @@ class PlayerHandler(BaseHTTPRequestHandler):
         content_type: str,
         content_length: int | None = None,
     ) -> None:
+        if content_type.startswith("text/html"):
+            with state_lock:
+                state = json.loads(json.dumps(current_state)) if current_state else {}
+            served_web_origins.clear()  # reflete a CSP da última página entregue
+            served_web_origins.update(allowed_web_origins(state))
+            self.send_header("Content-Security-Policy", frame_policy(state))
+            self.send_header("Referrer-Policy", "no-referrer")
+
         self.send_header(
             "Content-Type",
             content_type,
@@ -2208,6 +2307,23 @@ class PlayerHandler(BaseHTTPRequestHandler):
         )
 
         path = parsed.path
+
+        if path == "/web-probe":
+            # Só URLs presentes na playlist local; nunca um destino arbitrário.
+            url = urllib.parse.parse_qs(parsed.query).get("url", [""])[0]
+            with state_lock:
+                state = json.loads(json.dumps(current_state)) if current_state else {}
+            permitted = state_web_items(state)
+            if url not in permitted:
+                self._send_bytes(b"{}", 403, "application/json")
+                return
+            try:
+                timeout = max(1.0, min(60.0, float(permitted[url] or 10)))
+            except (TypeError, ValueError):
+                timeout = 10.0
+            result = web_probe(url, timeout, allowed_web_origins(state))
+            self._send_bytes(json.dumps(result).encode("utf-8"), 200, "application/json")
+            return
 
         if path in {"/", "/index.html"}:
             # Conteúdo lido uma vez da release resolvida (nunca via current/).

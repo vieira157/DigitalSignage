@@ -112,6 +112,7 @@
     let currentIndex = 0;
     let currentNode = null;
     let itemTimer = null;
+    let webCleanup = null;
 
     let itemStartedAt = Date.now() / 1000;
     let renderState = "boot";
@@ -521,8 +522,73 @@
     // RENDER
     // ========================================================
 
+    // Página web somente para exibição (portado da linha RC). O iframe fica
+    // isolado (sandbox, sem câmera/microfone/autoplay) e só aparece depois de
+    // /web-probe confirmar que o site pode ser embutido; até lá, mostra a
+    // imagem de fallback do conteúdo.
+    function renderWeb(content, durationSec, token) {
+        const container = document.createElement("div");
+        const fallback = new Image();
+        fallback.className = "media";
+        if (content.url) fallback.src = content.url;
+        container.appendChild(fallback);
+        swapNode(container);
+        scheduleNext(durationSec);
+        const frame = document.createElement("iframe");
+        frame.className = "media";
+        frame.style.border = "0";
+        frame.style.visibility = "hidden";
+        frame.referrerPolicy = "no-referrer";
+        frame.setAttribute("sandbox", "allow-scripts allow-same-origin");
+        frame.setAttribute("allow", "autoplay 'none'; camera 'none'; microphone 'none'; geolocation 'none'");
+        let expired = false;
+        const controller = new AbortController();
+        const active = () => !expired && token === renderToken;
+        const failed = reason => {
+            if (!active()) return;
+            frame.remove();
+            expired = true;
+            renderState = reason;
+            reportPlayback(true);
+        };
+        const timeout = setTimeout(() => failed("web_timeout"),
+            Math.max(1, Math.min(60, Number(content.web_timeout) || 10)) * 1000);
+        const blocked = event => {
+            if (event.violatedDirective.startsWith("frame-src")) failed("web_blocked");
+        };
+        frame.onload = () => {
+            if (!active()) return;
+            clearTimeout(timeout);
+            frame.style.visibility = "visible";
+            renderState = "web_display_started";
+            reportPlayback(true);
+        };
+        frame.onerror = () => failed("web_error");
+        document.addEventListener("securitypolicyviolation", blocked);
+        webCleanup = () => {
+            expired = true;
+            controller.abort();
+            clearTimeout(timeout);
+            frame.onload = frame.onerror = null;
+            document.removeEventListener("securitypolicyviolation", blocked);
+            frame.remove();
+            container.remove();
+        };
+        renderState = "web_loading";
+        fetch("/web-probe?url=" + encodeURIComponent(content.web_url), {signal: controller.signal, cache: "no-store"})
+            .then(response => { if (!response.ok) throw new Error("probe"); return response.json(); })
+            .then(result => {
+                if (!active()) return;
+                if (result.status !== "accessible") { failed("web_" + result.status); return; }
+                renderState = "web_accessible";
+                frame.src = result.url;
+                container.appendChild(frame);
+            }).catch(() => { if (active()) failed("web_unavailable"); });
+    }
+
     function renderCurrent() {
         clearItemTimer();
+        if (webCleanup) { webCleanup(); webCleanup = null; }
 
         const item = currentItem();
 
@@ -564,6 +630,11 @@
                 token
             );
 
+            return;
+        }
+
+        if (content.content_type === "web") {
+            renderWeb(content, item.duration_sec, token);
             return;
         }
 
@@ -822,6 +893,7 @@
         "beforeunload",
         () => {
             clearItemTimer();
+            if (webCleanup) { webCleanup(); webCleanup = null; }
 
             if (currentNode) {
                 destroyNode(currentNode);
