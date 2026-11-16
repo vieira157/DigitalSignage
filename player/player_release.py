@@ -203,7 +203,12 @@ def build(source, output):
     source, output = Path(source), Path(output)
     data, cat, names = manifest(source, verify=False)
     for path in source.rglob("*"):
-        if path.is_file() and path.relative_to(source).as_posix() not in names:
+        relative_name = path.relative_to(source).as_posix()
+        # The A/B tree (player/ab/, player/ds_updater.py) lives beside the RC
+        # tree and is never packaged by this builder; it ships as ab-1 packages.
+        if relative_name.startswith("ab/") or relative_name == "ds_updater.py":
+            continue
+        if path.is_file() and relative_name not in names:
             if path.suffix in {".py", ".sh", ".service", ".timer", ".env"}:
                 raise ValueError("Uncatalogued executable/configuration: " + str(path.relative_to(source)))
     data["files"] = {name: digest(source / name) for name in sorted(names - {MANIFEST})}

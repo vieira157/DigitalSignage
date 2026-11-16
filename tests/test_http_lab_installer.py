@@ -99,7 +99,7 @@ elif kind=='python3':
         wrapper.chmod(0o755)
     script=tmp_path/"bootstrap.sh"
     functions="\n".join(f'{name}() {{ "{posix(sys.executable)}" "{posix(shim)}" {name} "$@"; }}' for name in ("getent","id","curl","python3"))
-    script.write_text((ROOT/"bootstrap/install_player.sh").read_text(encoding="utf-8").replace(
+    script.write_text((ROOT/"player/install_player.sh").read_text(encoding="utf-8").replace(
         'TRUST_KEY="/etc/digital-signage/player-release-public.pem"',f'TRUST_KEY="{posix(public)}"').replace(
         'set -Eeuo pipefail','set -Eeuo pipefail\n'+functions,1),encoding="utf-8",newline="\n")
     env=dict(os.environ,DS_ENVIRONMENT="lab",FIXTURE_ROOT=str(tmp_path),FIXTURE_HOME_POSIX=posix(tmp_path/"home"))
@@ -137,7 +137,7 @@ def test_real_bootstrap_http_gate_and_signature_before_engine(shell_lab,mode,env
 @pytest.mark.parametrize("uid,mode,symlink", [(1000,0o100644,False),(0,0o100666,False),(0,0o100644,True)])
 def test_inline_trust_policy_rejects_unprotected_key(monkeypatch,uid,mode,symlink):
     from types import SimpleNamespace
-    source=(ROOT/"bootstrap/install_player.sh").read_text(encoding="utf-8").split("<<'PYTRUST'\n",1)[1].split("\nPYTRUST",1)[0]
+    source=(ROOT/"player/install_player.sh").read_text(encoding="utf-8").split("<<'PYTRUST'\n",1)[1].split("\nPYTRUST",1)[0]
     monkeypatch.setattr(sys,"argv",["-","/synthetic/key.pem"])
     monkeypatch.setattr(Path,"lstat",lambda self:SimpleNamespace(st_uid=uid,st_mode=mode))
     monkeypatch.setattr(Path,"is_symlink",lambda self:symlink)

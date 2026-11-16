@@ -1,0 +1,12 @@
+# Reinicia o Player quando o updater root troca /opt/ds-player/current.
+# O root nunca reinicia o Player: ele só troca o symlink.
+[Unit]
+Description=Observa a troca de release do Digital Signage Player
+ConditionUser=@PLAYER_USER@
+
+[Path]
+PathChanged=/opt/ds-player/current
+Unit=ds-player-restart.service
+
+[Install]
+WantedBy=default.target

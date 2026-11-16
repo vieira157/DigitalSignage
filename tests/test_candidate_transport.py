@@ -59,7 +59,7 @@ def test_installer_rejects_http_and_code_arguments_without_network(tmp_path, kin
         path.chmod(0o755)
     env = dict(os.environ, PATH=posix(commands) + ":/usr/bin:/bin")
     extra = ["--code", "synthetic-secret"] if kind == "argument-code" else []
-    result = subprocess.run([str(bash), posix(ROOT / "bootstrap/install_player.sh"), "--server", "http://lab.invalid",
+    result = subprocess.run([str(bash), posix(ROOT / "player/install_player.sh"), "--server", "http://lab.invalid",
                              "--tv-id", "TEST", "--player-user", "lab", *extra], env=env, input=b"", capture_output=True, timeout=15)
     assert result.returncode != 0
     assert not marker.exists()

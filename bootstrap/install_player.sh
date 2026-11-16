@@ -1,312 +1,215 @@
 #!/usr/bin/env bash
+# Digital Signage — instalador do Player A/B (Debian 12 / Raspberry Pi OS Bookworm).
+#
+# Cria, administrativamente:
+#   /opt/ds-player/releases/<versão>/  + current      (root, imutável)
+#   /etc/ds-player/player.env                         (root:<usuário> 0640)
+#   /etc/ds-player/trust/release-public.pem           (root 0644; chave fornecida pelo administrador)
+#   /var/lib/ds-player/updater/                       (root 0700; estado A/B)
+#   /var/lib/ds-player/player/                        (<usuário> 0750; cache e state.json)
+#   /usr/local/lib/ds-updater/                        (root; updater + motor A/B)
+#   units de sistema (ds-updater*.{service,timer}) e de usuário (ds-player*)
+#
+# Não cria linha em sudoers, não executa nada do pacote como root e não confia
+# em chave baixada: a chave pública e a impressão digital SHA-256 vêm do administrador.
 set -Eeuo pipefail
+umask 022
 
 SERVER=""
 TV_ID=""
-CODE=""
-DISABLE_HW="1"
-TARGET_PLAYER_USER="${DS_PLAYER_USER:-}"
-ADOPT_LEGACY="0"
+PLAYER_USER=""
+PACKAGE=""
+SIGNATURE=""
+PUBLIC_KEY=""
+KEY_FINGERPRINT=""
+TOKEN_FILE=""
 LAB_HTTP="0"
-TRUST_KEY="/etc/digital-signage/player-release-public.pem"
+TEST_ROOT=""
+SOURCE_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
 usage() {
   cat <<'USAGE'
-Digital Signage - Instalador/Provisionador
+Digital Signage — instalador do Player A/B
 
-Uso:
-  install_player.sh --server https://servidor --tv-id TV01 --player-user arvedi
-  O código de provisionamento será solicitado de forma oculta.
+Uso (root):
+  install_player.sh --server https://servidor --tv-id TV01 --player-user pi \
+      --package player-3.4.0-ab.1.zip --signature player-3.4.0-ab.1.zip.sig \
+      --release-public-key release-public.pem --release-key-fingerprint <sha256>
 
-Opções adicionais:
-  --lab-http            HTTP somente com DS_ENVIRONMENT=lab e servidor explicitamente habilitado.
-  --enable-hw-video      Habilita decodificação de vídeo por hardware.
-  --adopt-legacy        Explicit administrative migration without a previous catalog.
-  --player-user USUARIO  Instala o player para outro usuário local (ex.: arvedi).
+Credencial do dispositivo (uma das opções):
+  (padrão)                 código de provisionamento lido em prompt oculto
+  --device-token-file F    arquivo root-only com o token já emitido pelo painel
+
+Opções:
+  --lab-http               provisionamento por HTTP só em servidor LAB habilitado
+  --source DIR             checkout do repositório (padrão: diretório pai deste script)
+  --test-root DIR          monta o layout sob DIR sem usuário/chown/systemd (somente testes)
 USAGE
 }
+
+die() { echo "ERRO: $*" >&2; exit 1; }
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --server) SERVER="${2:-}"; shift 2 ;;
-    --lab-http) LAB_HTTP="1"; shift ;;
     --tv-id) TV_ID="${2:-}"; shift 2 ;;
-    --code) echo "Informe o código no prompt oculto, nunca por argumento --code." >&2; exit 2 ;;
-    --wifi-ssid|--wifi-pass) echo "Configure a rede na preparação administrativa antes de instalar." >&2; exit 2 ;;
-    --enable-hw-video) DISABLE_HW="0"; shift ;;
-    --adopt-legacy) ADOPT_LEGACY="1"; shift ;;
-    --player-user) TARGET_PLAYER_USER="${2:-}"; shift 2 ;;
+    --player-user) PLAYER_USER="${2:-}"; shift 2 ;;
+    --package) PACKAGE="${2:-}"; shift 2 ;;
+    --signature) SIGNATURE="${2:-}"; shift 2 ;;
+    --release-public-key) PUBLIC_KEY="${2:-}"; shift 2 ;;
+    --release-key-fingerprint) KEY_FINGERPRINT="${2:-}"; shift 2 ;;
+    --device-token-file) TOKEN_FILE="${2:-}"; shift 2 ;;
+    --lab-http) LAB_HTTP="1"; shift ;;
+    --source) SOURCE_DIR="${2:-}"; shift 2 ;;
+    --test-root) TEST_ROOT="${2:-}"; shift 2 ;;
+    --code) die "informe o código no prompt oculto, nunca por argumento" ;;
     -h|--help) usage; exit 0 ;;
-    *) echo "Opção desconhecida: $1" >&2; usage; exit 2 ;;
+    *) usage >&2; die "opção desconhecida: $1" ;;
   esac
 done
 
-if [[ "$LAB_HTTP" == "1" && "${DS_ENVIRONMENT:-production}" != "lab" ]]; then
-  echo "Modo HTTP de laboratório recusado: exige DS_ENVIRONMENT=lab; proibido em produção." >&2
-  exit 1
+R="${TEST_ROOT%/}"
+if [[ -z "$TEST_ROOT" && "$(id -u)" -ne 0 ]]; then die "execute como root"; fi
+if [[ -n "$TEST_ROOT" ]]; then
+  [[ "$TEST_ROOT" = /* && -d "$TEST_ROOT" ]] || die "--test-root deve ser um diretório absoluto existente"
 fi
 
+[[ "$SERVER" =~ ^https?://[A-Za-z0-9.-]+(:[0-9]{1,5})?/?$ ]] || die "--server deve ser scheme://host[:porta]"
 SERVER="${SERVER%/}"
+[[ "$SERVER" == https://* || "$LAB_HTTP" == "1" ]] || die "HTTP exige --lab-http (somente laboratório)"
 TV_ID="$(printf '%s' "$TV_ID" | tr '[:lower:]' '[:upper:]')"
-
-[[ -n "$SERVER" && -n "$TV_ID" ]] || { usage; exit 2; }
-command -v python3 >/dev/null || { echo "python3 é obrigatório." >&2; exit 1; }
-command -v curl >/dev/null || { echo "curl é obrigatório." >&2; exit 1; }
-
-PLAYER_USER="${TARGET_PLAYER_USER:-${SUDO_USER:-$(id -un)}}"
-if ! getent passwd "$PLAYER_USER" >/dev/null 2>&1; then
-  echo "Usuário local não existe: $PLAYER_USER" >&2
-  exit 1
+[[ "$TV_ID" =~ ^[A-Z0-9][A-Z0-9_.-]{0,63}$ ]] || die "--tv-id inválido"
+[[ "$PLAYER_USER" =~ ^[a-z_][a-z0-9_-]{0,31}$ && "$PLAYER_USER" != "root" ]] || die "--player-user inválido"
+for f in "$PACKAGE" "$SIGNATURE" "$PUBLIC_KEY"; do [[ -f "$f" && ! -L "$f" ]] || die "arquivo ausente: ${f:-<vazio>}"; done
+[[ "$KEY_FINGERPRINT" =~ ^[0-9a-f]{64}$ ]] || die "--release-key-fingerprint deve ser SHA-256 (64 hex) informado pelo administrador"
+for f in player/ds_updater.py player/ab/engine.py player/ab/package.py player/ab/signature.py \
+         player/ab/systemd/user/ds-player.service player/ab/systemd/system/ds-updater.service; do
+  [[ -f "$SOURCE_DIR/$f" ]] || die "fonte incompleta: $SOURCE_DIR/$f"
+done
+# Caminhos absolutos e cwd neutro: o Python embutido (stdin) não pode importar
+# módulos plantados no diretório corrente.
+PACKAGE="$(realpath -e "$PACKAGE")"; SIGNATURE="$(realpath -e "$SIGNATURE")"
+PUBLIC_KEY="$(realpath -e "$PUBLIC_KEY")"; SOURCE_DIR="$(realpath -e "$SOURCE_DIR")"
+[[ -z "$TOKEN_FILE" ]] || TOKEN_FILE="$(realpath -e "$TOKEN_FILE")"
+cd /
+command -v python3 >/dev/null || die "python3 ausente"
+command -v openssl >/dev/null || die "openssl ausente"
+python3 -c 'import sys; sys.exit(sys.version_info < (3, 11))' || die "Python >= 3.11 exigido"
+if [[ -z "$TEST_ROOT" ]]; then
+  SYSTEMD_VERSION="$(systemctl --version | awk 'NR==1{print $2}')"
+  [[ "$SYSTEMD_VERSION" -ge 248 ]] || die "systemd >= 248 exigido (systemctl --user -M); encontrado $SYSTEMD_VERSION"
+  id "$PLAYER_USER" >/dev/null 2>&1 || die "usuário $PLAYER_USER inexistente: crie-o (sessão gráfica/autologin) antes de instalar"
 fi
-PLAYER_GROUP="$(id -gn "$PLAYER_USER" 2>/dev/null || echo "$PLAYER_USER")"
-USER_HOME="$(getent passwd "$PLAYER_USER" | cut -d: -f6)"
-[[ -n "$USER_HOME" ]] || { echo "Home não encontrado para $PLAYER_USER" >&2; exit 1; }
-PLAYER_HOME="$USER_HOME/DigitalSignagePlayer"
 
-as_root() {
-  if [[ "$(id -u)" -eq 0 ]]; then
-    "$@"
-  else
-    sudo "$@"
-  fi
-}
-if [[ -f "$PLAYER_HOME/local_player.py" || -f "$PLAYER_HOME/player.env" ]]; then
-  echo "Existing Player/configuration: no reprovisioning performed. Use player_release.py deploy --adopt-legacy with an approved local package to preserve the existing token." >&2
-  exit 1
+# --- 1. Chave pública: confiança administrativa, nunca TOFU -------------------
+ACTUAL_FP="$(openssl pkey -pubin -in "$PUBLIC_KEY" -outform DER 2>/dev/null | sha256sum | awk '{print $1}')"
+[[ -n "$ACTUAL_FP" && "$ACTUAL_FP" == "$KEY_FINGERPRINT" ]] || die "impressão digital da chave pública não confere (obtida: ${ACTUAL_FP:-inválida})"
+openssl dgst -sha256 -verify "$PUBLIC_KEY" -signature "$SIGNATURE" "$PACKAGE" >/dev/null \
+  || die "assinatura RSA/SHA-256 do pacote inicial inválida"
+
+# --- 2. Credencial do dispositivo -------------------------------------------
+TOKEN=""
+if [[ -n "$TOKEN_FILE" ]]; then
+  [[ -f "$TOKEN_FILE" && ! -L "$TOKEN_FILE" ]] || die "--device-token-file inválido"
+  TOKEN="$(tr -d '[:space:]' < "$TOKEN_FILE")"
+else
+  read -rsp "Código de provisionamento: " CODE </dev/tty; echo
+  TOKEN="$(DS_SERVER="$SERVER" DS_TV="$TV_ID" DS_CODE="$CODE" DS_LAB="$LAB_HTTP" python3 -I - <<'PYPROV'
+import json, os, platform, sys, urllib.request
+body = {"tv_id": os.environ["DS_TV"], "code": os.environ["DS_CODE"],
+        "architecture": platform.machine().lower(),
+        "python_version": "%d.%d" % sys.version_info[:2]}
+if os.environ["DS_LAB"] == "1":
+    body["lab_http"] = True
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *a, **k):
+        raise SystemExit("redirect recusado")
+request = urllib.request.Request(os.environ["DS_SERVER"] + "/api/player/provision",
+                                 data=json.dumps(body).encode(), method="POST",
+                                 headers={"Content-Type": "application/json"})
+with urllib.request.build_opener(NoRedirect()).open(request, timeout=30) as response:
+    print(json.loads(response.read(1 << 20))["device_token"])
+PYPROV
+)"
+  unset CODE
 fi
-umask 077
-TMP="$(mktemp -d)"
-PHASE="INSTALL_PREFLIGHT"
-finish() {
-  result=$?
-  trap - EXIT
-  if [[ "$result" != 0 ]]; then
-    echo "$PHASE: tentativa interrompida. Não reutilize código consumido; consulte o estado no painel e preserve o journal." >&2
-    if [[ -f "$TMP/auth-header" ]]; then
-      printf '{"state":"failed","error":"%s"}' "$PHASE" > "$TMP/install-status.json"
-      curl -fsS --max-time 5 -X POST "$SERVER/api/player/$TV_ID/installation" -H "@$TMP/auth-header" -H 'Content-Type: application/json' --data-binary "@$TMP/install-status.json" >/dev/null 2>&1 || true
-    fi
-  fi
-  rm -rf "$TMP"
-  exit "$result"
-}
-trap finish EXIT
+[[ -n "$TOKEN" && ! "$TOKEN" =~ [[:space:]] ]] || die "token do dispositivo ausente"
 
-log(){ printf '\n[Digital Signage] %s\n' "$*"; }
+# --- 3. Diretórios ------------------------------------------------------------
+own() { if [[ -z "$TEST_ROOT" ]]; then chown "$1" "$2"; fi; }
+mkd() { mkdir -p "$R$1"; chmod "$2" "$R$1"; own "$3" "$R$1"; }
+mkd /opt/ds-player 0755 root:root
+mkd /opt/ds-player/releases 0755 root:root
+mkd /etc/ds-player 0755 root:root
+mkd /etc/ds-player/trust 0755 root:root
+mkd /var/lib/ds-player 0755 root:root
+mkd /var/lib/ds-player/updater 0700 root:root
+mkd /var/lib/ds-player/player 0750 "$PLAYER_USER:$PLAYER_USER"
+mkd /usr/local/lib/ds-updater 0755 root:root
+mkd /usr/local/lib/ds-updater/ab 0755 root:root
 
-case "$SERVER" in
-  https://*) ;;
-  http://*) [[ "$LAB_HTTP" == "1" ]] || { echo "Use HTTPS ou habilite explicitamente --lab-http em laboratório." >&2; exit 1; } ;;
-  *) echo "Servidor deve usar HTTP(S)." >&2; exit 1 ;;
-esac
-python3 - "$SERVER" <<'PYBASE'
-import sys
-from urllib.parse import urlsplit
-value=sys.argv[1]
-p=urlsplit(value)
-if not p.hostname or p.username or p.password or p.query or p.fragment or p.path or any(ord(c)<33 for c in value) or '\\' in value:
-    raise SystemExit('Invalid server origin')
-_ = p.port
-PYBASE
-WEB_ORIGINS=$(python3 - <<'PYWEB'
-import os
-from urllib.parse import urlsplit
-values=[]
-for value in os.environ.get('DS_WEB_ALLOWED_ORIGINS','').split(','):
-    value=value.strip()
-    if not value: continue
-    parsed=urlsplit(value)
-    if (parsed.scheme not in {'http','https'} or not parsed.hostname or parsed.username or parsed.password
-            or parsed.path not in {'','/'} or parsed.query or parsed.fragment
-            or any(c not in 'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789.-:/' for c in value)):
-        raise SystemExit('WEB_POLICY: informe somente origens HTTP(S) explícitas em DS_WEB_ALLOWED_ORIGINS')
-    _=parsed.port
-    values.append(value.rstrip('/'))
-print(','.join(values))
-PYWEB
-)
-if [[ "$LAB_HTTP" == "1" || "$SERVER" == https://* ]]; then
-  # Establish local trust before contacting HTTP or executing downloaded code.
-  command -v openssl >/dev/null || { echo "OpenSSL obrigatório." >&2; exit 1; }
-  python3 - "$TRUST_KEY" <<'PYTRUST'
+put() { install -m "$2" "$1" "$R$3"; own root:root "$R$3"; }
+put "$PUBLIC_KEY" 0644 /etc/ds-player/trust/release-public.pem
+put "$SOURCE_DIR/player/ds_updater.py" 0644 /usr/local/lib/ds-updater/ds_updater.py
+put "$SOURCE_DIR/player/ab/__init__.py" 0644 /usr/local/lib/ds-updater/ab/__init__.py
+for m in engine package signature; do
+  put "$SOURCE_DIR/player/ab/$m.py" 0644 "/usr/local/lib/ds-updater/ab/$m.py"
+done
+
+ENV_TMP="$(mktemp "$R/etc/ds-player/.player.env.XXXXXX")"
+{
+  echo "DS_SERVER_BASE=$SERVER"
+  echo "DS_TV_ID=$TV_ID"
+  echo "DS_DEVICE_TOKEN=$TOKEN"
+  echo "DS_PLAYER_USER=$PLAYER_USER"
+  echo "DS_AB_MAX_ATTEMPTS=3"
+  echo "DS_AB_HEALTHY_PROBES=3"
+} > "$ENV_TMP"
+chmod 0640 "$ENV_TMP"; own "root:$PLAYER_USER" "$ENV_TMP"
+mv -f "$ENV_TMP" "$R/etc/ds-player/player.env"
+unset TOKEN
+
+# --- 4. Release inicial: extração segura + selo pelo motor A/B -----------------
+DS_R="$R" DS_PKG="$PACKAGE" DS_TEST="${TEST_ROOT:+1}" python3 -B -E -s - "$R/usr/local/lib/ds-updater" <<'PYINIT'
+import os, secrets, sys
 from pathlib import Path
-import sys
-key=Path(sys.argv[1])
-for path in (key, *key.parents):
-    info=path.lstat()
-    if path.is_symlink() or info.st_uid != 0 or info.st_mode & 0o022:
-        raise SystemExit('Trust key/path must be root-owned and not writable by others')
-if not key.is_file():
-    raise SystemExit('Missing trusted public key')
-PYTRUST
-fi
-as_root python3 - "$PLAYER_USER" "$(getent passwd "$PLAYER_USER" | cut -d: -f3)" <<'PYPREFLIGHT'
-# SYS_PREFLIGHT: do not consume a one-time code before bus/graphical checks.
-import os,subprocess,sys
-from pathlib import Path
-user,uid=sys.argv[1:]
-prefix=['runuser','-u',user,'--','env','XDG_RUNTIME_DIR=/run/user/'+uid,'DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/'+uid+'/bus']
+sys.path.insert(0, sys.argv[1])
+from ab import engine as ab, package as abpkg
+root = os.environ["DS_R"]
+layout = ab.Layout(Path(root + "/opt/ds-player"), Path(root + "/var/lib/ds-player/updater"))
+work = layout.state_dir / ("install-" + secrets.token_hex(6))
 try:
-    system=subprocess.run(['systemctl','show','--property=Version','--value'],check=True,capture_output=True,text=True,timeout=15)
-    manager=subprocess.run(prefix+['systemctl','--user','show-environment'],check=True,capture_output=True,text=True,timeout=15)
-    if not system.stdout.strip(): raise ValueError('empty manager')
-except Exception:
-    raise SystemExit('SYS_MANAGER: manager de sistema/usuário indisponível; abra a sessão gráfica do usuário correto')
-env=dict(line.split('=',1) for line in manager.stdout.splitlines() if '=' in line)
-graphics=[k+'='+env[k] for k in ('DISPLAY','XAUTHORITY','WAYLAND_DISPLAY','XDG_RUNTIME_DIR') if env.get(k)]
-if env.get('DISPLAY'):
-    try:
-        checked=subprocess.run(prefix+graphics+['xdpyinfo','-display',env['DISPLAY']],capture_output=True,timeout=5)
-        if checked.returncode==0: sys.exit(0)
-    except Exception: pass
-elif env.get('WAYLAND_DISPLAY') and (Path('/run/user')/uid/env['WAYLAND_DISPLAY']).is_socket():
-    sys.exit(0)
-raise SystemExit('GUI_UNAVAILABLE: importe DISPLAY/XAUTHORITY no manager da sessão gráfica antes de provisionar')
-PYPREFLIGHT
-PHASE="INSTALL_NETWORK"
-SERVER_HEALTH="$TMP/server-health.json"
-curl -fsS "$SERVER/health" -o "$SERVER_HEALTH"
-SERVER_VERSION=$(python3 - "$SERVER_HEALTH" "$LAB_HTTP" <<'PYHEALTH'
-import json,sys,platform
-p=json.load(open(sys.argv[1]))
-if p.get('status') != 'ok' or not p.get('app_version'):
-    raise SystemExit('Server health/version unavailable')
-if sys.argv[2]=='1' and p.get('lab_http_enabled') is not True:
-    raise SystemExit('Server has not explicitly enabled laboratory HTTP')
-print(p['app_version'])
-PYHEALTH
-)
-if [[ -z "$CODE" ]]; then
-  read -r -s -p "Código de provisionamento: " CODE; echo
-fi
-[[ -n "$CODE" ]] || exit 1
-printf '%s' "$CODE" > "$TMP/provision-code"
-python3 - "$TV_ID" "$TMP/provision-code" "$TMP/request.json" "$LAB_HTTP" <<'PYREQUEST'
-import json,sys,platform
-from pathlib import Path
-Path(sys.argv[3]).write_text(json.dumps({'tv_id':sys.argv[1],'code':Path(sys.argv[2]).read_text(),'lab_http':sys.argv[4]=='1','architecture':platform.machine(),'python_version':platform.python_version()}))
-PYREQUEST
-unset CODE
-log "Provisionando $TV_ID em $SERVER para o usuário $PLAYER_USER"
-PROVISION_JSON="$TMP/provision.json"
-PHASE="INSTALL_PROVISION"
-HTTP_CODE=$(curl -sS -o "$PROVISION_JSON" -w '%{http_code}' \
-  -X POST "$SERVER/api/player/provision" \
-  -H 'Content-Type: application/json' \
-  --data-binary "@$TMP/request.json")
+    manifest = abpkg.safe_extract(Path(os.environ["DS_PKG"]), work)
+    result = ab.Engine(layout, enforce_root=not os.environ.get("DS_TEST")).install_initial(work)
+    print(f"[INSTALL] release inicial {result.active}: {result.outcome}")
+finally:
+    if work.exists():
+        ab._force_rmtree(work)
+PYINIT
 
-if [[ "$HTTP_CODE" != "200" ]]; then
-  case "$HTTP_CODE" in
-    401) echo "PROV_CODE: código inválido, expirado ou consumido; gere novo código no painel (HTTP 401)." >&2 ;;
-    409) echo "PROV_RELEASE_COMPAT: release recusada ou arquitetura/Python incompatível; verifique o cadastro e a auditoria no painel (HTTP 409)." >&2 ;;
-    403) echo "PROV_TRANSPORT: transporte não autorizado; confira modo LAB explícito nos dois lados (HTTP 403)." >&2 ;;
-    *) echo "PROV_HTTP: provisionamento falhou (HTTP $HTTP_CODE); consulte o administrador." >&2 ;;
-  esac
-  exit 1
+# --- 5. Units -----------------------------------------------------------------
+mkd /etc/systemd/system 0755 root:root
+mkd /etc/systemd/user 0755 root:root
+for u in ds-updater.service ds-updater.timer ds-updater-boot.service; do
+  put "$SOURCE_DIR/player/ab/systemd/system/$u" 0644 "/etc/systemd/system/$u"
+done
+for u in ds-player.service ds-player-restart.path ds-player-restart.service; do
+  sed "s/@PLAYER_USER@/$PLAYER_USER/g" "$SOURCE_DIR/player/ab/systemd/user/$u" > "$R/etc/systemd/user/$u"
+  chmod 0644 "$R/etc/systemd/user/$u"; own root:root "$R/etc/systemd/user/$u"
+done
+
+if [[ -n "$TEST_ROOT" ]]; then
+  echo "[INSTALL] --test-root: usuário, ownership, linger e systemd não foram alterados"
+  exit 0
 fi
 
-readarray -t VALUES < <(python3 - "$PROVISION_JSON" <<'PY'
-import json,sys
-p=json.load(open(sys.argv[1],encoding='utf-8'))
-r=p.get('release') or {}
-for v in [p.get('device_token',''),r.get('version',''),r.get('url',''),r.get('sha256','')]:
-    print(v)
-PY
-)
-TOKEN="${VALUES[0]:-}"
-VERSION="${VALUES[1]:-}"
-RELEASE_URL="${VALUES[2]:-}"
-SHA256="${VALUES[3]:-}"
-
-[[ -n "$TOKEN" ]] || { echo "Servidor não retornou token." >&2; exit 1; }
-printf 'Authorization: Bearer %s\n' "$TOKEN" > "$TMP/auth-header"
-[[ -n "$VERSION" && -n "$RELEASE_URL" && -n "$SHA256" ]] || {
-  echo "O provisionamento foi aceito, mas não há release estável registrada no servidor." >&2
-  echo "Cadastre/promova uma release no painel e gere um novo código de provisionamento." >&2
-  exit 1
-}
-
-case "$RELEASE_URL" in
-  http://*|https://*) DOWNLOAD_URL="$RELEASE_URL" ;;
-  /*) DOWNLOAD_URL="$SERVER$RELEASE_URL" ;;
-  *) DOWNLOAD_URL="$SERVER/$RELEASE_URL" ;;
-esac
-
-log "Baixando Player $VERSION"
-python3 - "$SERVER" "$DOWNLOAD_URL" <<'PYURL'
-import sys
-from urllib.parse import urlsplit
-a,b=map(urlsplit,sys.argv[1:])
-if (a.scheme,a.netloc)!=(b.scheme,b.netloc):
-    raise SystemExit('Release URL must belong to configured server')
-PYURL
-
-PACKAGE="$TMP/player.zip"
-PHASE="INSTALL_NETWORK"
-curl -f --retry 3 --retry-delay 2 \
-  -H "@$TMP/auth-header" \
-  "$DOWNLOAD_URL" -o "$PACKAGE"
-
-PHASE="INSTALL_HASH"
-ACTUAL_SHA=$(python3 - "$PACKAGE" <<'PY'
-import hashlib,sys
-h=hashlib.sha256()
-with open(sys.argv[1],'rb') as f:
-    for c in iter(lambda:f.read(1024*1024),b''): h.update(c)
-print(h.hexdigest())
-PY
-)
-[[ "${ACTUAL_SHA,,}" == "${SHA256,,}" ]] || { echo "SHA-256 inválido." >&2; exit 1; }
-
-SIGNATURE_ARGS=()
-if [[ "$LAB_HTTP" == "1" || "$SERVER" == https://* ]]; then
-  PHASE="INSTALL_SIGNATURE"
-  SIGNATURE="$TMP/release.sig"
-  curl -fsS -H "@$TMP/auth-header" "$DOWNLOAD_URL.sig" -o "$SIGNATURE"
-  openssl dgst -sha256 -verify "$TRUST_KEY" -signature "$SIGNATURE" "$PACKAGE" >/dev/null
-  SIGNATURE_ARGS=(--signature "$SIGNATURE")
-fi
-
-# Read only the named engine after checking the archive hash.
-ENGINE="$TMP/player_release.py"
-python3 - "$PACKAGE" "$TMP" <<'PYENGINE'
-from pathlib import Path
-import sys, zipfile
-with zipfile.ZipFile(sys.argv[1]) as z:
-    for name in ('player_release.py', 'player_files.json'):
-        if z.namelist().count(name) != 1 or z.getinfo(name).file_size > 1024 * 1024:
-            raise SystemExit('Invalid release engine/catalog')
-        Path(sys.argv[2], name).write_bytes(z.read(name))
-PYENGINE
-
-ENV_TMP="$TMP/player.env"
-cat > "$ENV_TMP" <<ENV
-DS_SERVER_BASE=$SERVER
-DS_TV_ID=$TV_ID
-DS_DEVICE_TOKEN=$TOKEN
-DS_ENVIRONMENT=${DS_ENVIRONMENT:-production}
-DS_LAB_ALLOW_HTTP=$LAB_HTTP
-DS_WEB_ALLOWED_ORIGINS=$WEB_ORIGINS
-DS_LOCAL_HOST=127.0.0.1
-DS_LOCAL_PORT=8765
-DS_DISABLE_HW_VIDEO_DECODE=$DISABLE_HW
-DS_NETWORK_RECOVERY_AFTER_FAILURES=3
-DS_NETWORK_REBOOT_AFTER_FAILURES=15
-DS_NETWORK_REBOOT_COOLDOWN_SECONDS=3600
-ENV
-chmod 600 "$ENV_TMP"
-
-log "Installing validated release transaction"
-PHASE="INSTALL_DEPLOY"
-DEPLOY_ARGS=(deploy --package "$PACKAGE" --sha256 "$SHA256" --version "$VERSION"
-  --user "$PLAYER_USER" --server-version "$SERVER_VERSION" --env-file "$ENV_TMP" "${SIGNATURE_ARGS[@]}")
-if [[ "$ADOPT_LEGACY" == "1" ]]; then
-  DEPLOY_ARGS+=(--adopt-legacy)
-fi
-as_root python3 "$ENGINE" "${DEPLOY_ARGS[@]}"
-printf '{"state":"installed"}' > "$TMP/install-status.json"
-curl -fsS --max-time 5 -X POST "$SERVER/api/player/$TV_ID/installation" -H "@$TMP/auth-header" -H 'Content-Type: application/json' --data-binary "@$TMP/install-status.json" >/dev/null || echo "INSTALL_RECEIPT: instalação concluída; recibo não entregue, confirme heartbeat no painel" >&2
-log "Files, services and release health verified."
-log "Transaction backup: /var/backups/digital-signage-player"
-
-# Network provisioning belongs to the one-time administrative preparation.
+systemctl daemon-reload
+systemctl enable ds-updater-boot.service ds-updater.timer
+# Habilita para o usuário sem depender de um user manager em execução;
+# ConditionUser impede execução para outros usuários.
+systemctl --global enable ds-player.service ds-player-restart.path
+loginctl enable-linger "$PLAYER_USER"
+systemctl start ds-updater.timer
+echo "[INSTALL] concluído. Chave confiável: $ACTUAL_FP"
+echo "[INSTALL] Linger habilitado: o Player sobe no boot (HTTP sem GUI);"
+echo "          o Chromium exige sessão gráfica do usuário $PLAYER_USER (autologin)."

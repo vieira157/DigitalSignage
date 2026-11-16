@@ -94,25 +94,172 @@ Tempo de relógio nunca é critério de decisão.
   inventário exato, hashes comparados com `hmac.compare_digest`, sem bits de
   escrita e, como root, dono uid 0.
 
-## Pendências para a Entrega 2 (integração Debian / updater root)
+`prune()` (Entrega 2) remove releases seladas que não sejam active, previous,
+golden ou o alvo de `current`, e só roda em estado STABLE. Nomes desconhecidos
+nunca são apagados.
 
-1. **Chave de assinatura:** o contrato existente é RSA/SHA-256 destacado sobre
-   o ZIP, verificado com `openssl dgst -sha256 -verify` (implementado em
-   `OpenSSLRsaSha256Authenticator`). Ainda faltam o caminho da chave no layout
-   novo e a forma de provisionamento (TOFU ou administrativo). O padrão é
-   `UnconfiguredAuthenticator`, que recusa tudo.
-2. **Ponto de contagem de tentativas:** `record_boot_attempt` precisa ser
-   chamado por um componente root antes de **cada** início do Player, incluindo
-   reinícios por `Restart=`. A unit e o mecanismo ainda serão definidos.
-3. **Origem da confirmação de saúde:** quem chama `confirm_healthy` é o updater
-   root, a partir de uma sonda própria (HTTP em `127.0.0.1:8765` com
-   versão/txid). O Player nunca escreve em `updater/`.
-4. **Extração do ZIP** para um diretório de staging root (limites, nomes) antes
-   de `prepare_candidate`.
-5. **Limpeza** de releases antigas (preservando active, previous, golden e a
-   candidata). Ainda não implementada; nada é apagado.
-6. **Re-download** quando todas as releases locais forem inválidas
-   (`UNRECOVERABLE`).
-7. Execução em Linux dos 4 testes que exigem symlink real. Neste host Windows
-   eles ficam como *skipped*; os demais cenários rodam com um ponteiro de teste
-   baseado em arquivo e `os.replace`.
+# Entrega 2 — integração Debian, updater root e runtime
+
+## Componentes
+
+| Componente | Local no repositório | Instalado em | Executa como |
+|---|---|---|---|
+| Runtime do Player (derivado do 3.2.1-stable, Chromium) | `player/ab/release/` | `/opt/ds-player/releases/<v>/` (pacote `ab-1`) | usuário do Player |
+| Updater | `player/ds_updater.py` + `player/ab/{engine,package,signature}.py` | `/usr/local/lib/ds-updater/` | root (unit de sistema) |
+| Formato de pacote `ab-1` | `player/ab/package.py` | idem | root / servidor |
+| Units | `player/ab/systemd/{user,system}/` | `/etc/systemd/{user,system}/` | — |
+| Instalador | `bootstrap/install_player.sh` | — | root (administrador) |
+
+## Pacote `ab-1`
+
+ZIP só com arquivos regulares. O `manifest.json` declara `package_format`,
+`version`, `channel`/`status`, `min_server_version`, `target`
+(os/arquiteturas/python_min), `entrypoint` e o inventário
+`files {caminho: sha256}`.
+
+Ficam fora do pacote, e são recusados na construção e na extração:
+- `player.env`, `sudoers`, `.service`, `.timer`, `.path`, `.env`;
+- `media/`, `cache/`, `logs/`, `etc/`, `systemd/`, `state*`;
+- `AB_SEAL.json`.
+
+O updater e o servidor aplicam as mesmas regras (`safe_extract`):
+- recusam traversal, caminhos absolutos, `\`, symlinks, FIFOs/dispositivos,
+  diretórios, duplicatas (sem distinção de maiúsculas), membros cifrados e
+  membros fora do inventário;
+- conferem o SHA-256 de cada membro;
+- limitam 256 membros, 32 MiB por membro, 64 MiB no total e razão de
+  compressão 200.
+
+Construção: `python -m player.ab.package build player/ab/release <saída.zip> <versão>`.
+A assinatura segue o contrato existente:
+`openssl dgst -sha256 -sign <privada.pem> -out <saída.zip.sig> <saída.zip>`.
+
+**Mudança no servidor (necessária):** `deploy/release_validation.py` (e a
+validação estrutural do upload em `app.py`) passam a chamar `unpack_any`.
+Pacotes `ab-1` seguem as regras acima. Pacotes RC continuam em
+`player_release.unpack`, sem alteração.
+
+Sem essa mudança, o servidor só aceitaria pacotes que declarassem o contrato
+RC (`generated: sudoers`, `player_release.py` obrigatório). Rotas, banco,
+painel e autenticação não mudaram.
+
+## Contrato com o servidor (existente, sem endpoint novo)
+
+O updater consome a fila de comandos já existente:
+- `GET /api/player/{tv}/commands`
+- `POST /api/player/{tv}/commands/{id}/ack`
+- `GET /api/player/{tv}/release/{arquivo}[.sig]`
+
+A autenticação é `Authorization: Bearer <token do dispositivo>`.
+
+Ele trata somente `update_player` e `reboot`; o runtime ignora esses dois
+comandos e não os confirma.
+
+Os `args` de `update_player` são produzidos por `release_command_args`:
+`version`, `url`, `sha256`, `filename`, `signature_url`.
+
+O updater só aceita:
+- `url == /api/player/<TV>/release/<arquivo>.zip`;
+- `signature_url == url + ".sig"`, que é obrigatório;
+- `sha256` com 64 caracteres hexadecimais;
+- versão válida, acima da mínima, diferente da ativa e não rejeitada.
+
+Essa política é checada **antes** do download. Redirects são recusados e o
+download é limitado a 64 MiB.
+
+O heartbeat do runtime passa a incluir `architecture` e `python_version`,
+exigidos pelo gate `release_command_args` do servidor, além de `ab_release`.
+
+## Chave pública (sem TOFU)
+
+- Fica em `/etc/ds-player/trust/release-public.pem` (root 0644), instalada pelo
+  administrador.
+- O instalador exige `--release-key-fingerprint`: o SHA-256 do DER da chave
+  pública, informado fora de banda. A instalação é recusada se não conferir.
+- O pacote inicial é verificado com essa chave antes de qualquer gravação.
+- Sem chave instalada, o updater usa `UnconfiguredAuthenticator` e recusa toda
+  ativação com `KEY_NOT_PROVISIONED`, sem baixar nada.
+- A chave nunca vem do servidor nem do pacote.
+
+## Contagem de tentativas, saúde e reinício
+
+1. `ds-updater-boot.service` (root, offline, `Before=systemd-user-sessions.service`)
+   reconcilia e, se houver candidata em teste, conta a tentativa do boot
+   **antes** de qualquer sessão de usuário, portanto antes do Player.
+   - O primeiro início observado nesse boot já está pago e não é contado de novo.
+2. Reinícios dentro da sessão (`Restart=always`, reinício pela path unit) são
+   contados pelo `ds-updater.timer`. Ele observa `InvocationID`/`NRestarts`
+   da unit de usuário com `systemctl --user -M <usuário>@`, só leitura.
+   - Isso exige systemd 248 ou mais novo e linger.
+   - Essa contagem é **posterior** ao início (no máximo um ciclo do timer).
+   - `StartLimitBurst=5` interrompe laços de falha rápidos entre ciclos.
+   - Sem user manager, o resultado é explícito: nenhuma confirmação acontece,
+     e as tentativas passam a ser contadas apenas no boot.
+3. A sonda root é independente da GUI e só confirma quando **todas** estas
+   condições valem:
+   - a unit está `active/running`;
+   - o `MainPID` pertence ao usuário do Player e tem `cwd` igual a
+     `releases/<candidata>` (lido de `/proc`);
+   - o `/health` informa a versão e o `release_dir` da candidata;
+   - `pid` e `invocation_id` do `/health` coincidem com os da unit;
+   - `self_check.ok` é verdadeiro;
+   - `worker_ticks` está crescendo.
+
+   A confirmação ocorre após `DS_AB_HEALTHY_PROBES` sondas consecutivas
+   (padrão 3), contadas por sonda e não por relógio.
+4. O root nunca reinicia o Player. `ds-player-restart.path` (usuário) observa
+   `/opt/ds-player/current` e reinicia o Player. Como fallback, o runtime lê
+   `readlink(current)` a cada 15 s e encerra de forma controlada se o alvo
+   mudar.
+
+## Runtime
+
+- `current` é resolvido **uma vez**, em `Path(__file__).resolve()`, e o
+  `sys.path[0]` é fixado na release concreta.
+- `cwd` é a release concreta; `player_local.html` é lido uma vez para a
+  memória.
+- Durante a sessão, nada é aberto através de `current/`. O teste com audit
+  hook comprova isso.
+- Os dados ficam em `/var/lib/ds-player/player`. A importação não cria
+  diretórios; `prepare_runtime()` cria.
+- O `/health` traz seções separadas: `http`, `gui`, `playback_status`,
+  `release` e `self_check`.
+- O `state.json` usa `state_schema` e `state_min_reader`, e é gravado com
+  `fsync` do arquivo e do diretório.
+  - O formato legado (3.2.1, sem schema) é aceito.
+  - Um arquivo de schema mais novo é aceito quando `state_min_reader ≤ 1`.
+  - Caso contrário, o arquivo é preservado como
+    `state.json.unsupported-<schema>`, e o estado é reconstruído na próxima
+    sincronização.
+
+## Separação de privilégios
+
+- O Player nunca executa nada como root. Não há sudo, sudoers nem `apply_services`.
+- O root nunca lê o diretório de dados do Player nem aceita caminho, URL ou
+  comando dele.
+- O que o root lê do Player é observação: o estado da unit, `/proc` e
+  `/health`. Isso só influencia confirmar ou reverter **releases já assinadas
+  e seladas**.
+  - Um Player comprometido poderia, no máximo, provocar rollback para uma
+    release anterior confiável ou manter a candidata em teste.
+- `/var/lib/ds-player/updater` é root 0700.
+- Os scripts executados como root (`/usr/local/lib/ds-updater`) são root 0644,
+  e as units são root 0644.
+- O instalador executa o Python embutido com `cd /` e caminhos absolutos, para
+  que nenhum módulo plantado no diretório corrente seja importado.
+
+## Pendências conhecidas
+
+- Validar em instalação limpa na VM Debian 12 (Entrega 3):
+  - `systemctl --user -M` sob `ProtectSystem=full`/`PrivateTmp`;
+  - o disparo de `PathChanged` na troca do symlink;
+  - linger;
+  - `--global enable` com `ConditionUser`.
+- O ownership aplicado pelo instalador real só é verificável na instalação
+  real. `tests/test_ab_root.py` cobre motor, updater e permissões como UID 0.
+- O updater não se autoatualiza: atualizá-lo exige reinstalação administrativa.
+- Re-download automático quando o resultado for `UNRECOVERABLE` ainda não
+  existe.
+- O builder RC (`scripts/build_player_release.py`) passa a recusar a geração
+  de pacotes RC por sua trava de igualdade, porque o bootstrap agora é o
+  instalador A/B.

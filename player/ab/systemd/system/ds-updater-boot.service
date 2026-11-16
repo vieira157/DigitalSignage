@@ -1,0 +1,21 @@
+# Reconciliação administrativa A/B no boot, ANTES de qualquer sessão de usuário
+# (logo, antes do Player). Offline: não acessa a rede.
+# Conta a tentativa de início do boot quando há release candidata em teste.
+[Unit]
+Description=Digital Signage A/B boot reconcile (root)
+After=local-fs.target
+Before=systemd-user-sessions.service
+ConditionPathExists=/etc/ds-player/player.env
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/bin/python3 -B -E -s /usr/local/lib/ds-updater/ds_updater.py boot
+TimeoutStartSec=5min
+UMask=0022
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectHome=read-only
+
+[Install]
+WantedBy=multi-user.target

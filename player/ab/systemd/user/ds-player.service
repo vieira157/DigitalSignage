@@ -1,0 +1,26 @@
+# Digital Signage Player (runtime A/B) — unit de USUÁRIO.
+# Instalada em /etc/systemd/user/ (root, 0644); habilitada com
+# `systemctl --global enable`; ConditionUser restringe ao usuário do Player.
+# Requer linger (loginctl enable-linger <usuário>) para subir no boot sem login:
+# o HTTP local funciona sem GUI/HDMI; o Chromium sobe quando houver sessão gráfica.
+[Unit]
+Description=Digital Signage Player (A/B)
+ConditionUser=@PLAYER_USER@
+ConditionPathExists=/opt/ds-player/current
+StartLimitIntervalSec=300
+StartLimitBurst=5
+
+[Service]
+Type=simple
+EnvironmentFile=/etc/ds-player/player.env
+Environment=DS_AB_ROOT=/opt/ds-player
+Environment=DS_DATA_DIR=/var/lib/ds-player/player
+# current é resolvido uma única vez (pelo exec e por Path(__file__).resolve()).
+ExecStart=/usr/bin/python3 -B -E -s /opt/ds-player/current/local_player.py
+Restart=always
+RestartSec=5
+UMask=0027
+NoNewPrivileges=yes
+
+[Install]
+WantedBy=default.target

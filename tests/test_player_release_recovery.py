@@ -383,7 +383,7 @@ def test_nonexistent_user_bootstrap_never_contacts_server(tmp_path):
     def posix(path):
         s = path.resolve().as_posix()
         return "/" + s[0].lower() + s[2:] if os.name == "nt" else s
-    script = Path(engine.__file__).parents[1] / "bootstrap/install_player.sh"
+    script = Path(engine.__file__).parents[1] / "player/install_player.sh"
     env = os.environ.copy()
     env["PATH"] = posix(commands) + ":/usr/bin:/bin"
     result = subprocess.run([str(bash), posix(script), "--server", "http://example.invalid", "--tv-id", "TEST",

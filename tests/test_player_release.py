@@ -314,8 +314,9 @@ def test_legacy_migration_explicit_and_reversible(lab, tmp_path):
 
 
 def test_installers_and_builder_use_one_catalog():
-    assert (ROOT / "bootstrap/install_player.sh").read_bytes() == (ROOT / "player/install_player.sh").read_bytes()
-    text = (ROOT / "bootstrap/install_player.sh").read_text(encoding="utf-8")
+    # bootstrap/install_player.sh is now the A/B installer (tests/test_ab_install.py);
+    # the RC installer remains player/install_player.sh.
+    text = (ROOT / "player/install_player.sh").read_text(encoding="utf-8")
     assert 'DEPLOY_ARGS=(deploy' in text
     assert 'for n in local_player.py' not in text
     assert 'cp -a "$PAYLOAD/."' not in text

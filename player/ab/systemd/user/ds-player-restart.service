@@ -1,0 +1,10 @@
+# Acionada por ds-player-restart.path. Executa como o próprio usuário.
+[Unit]
+Description=Reinício controlado do Digital Signage Player após troca de release
+ConditionUser=@PLAYER_USER@
+
+[Service]
+Type=oneshot
+# Após um rollback o Player pode estar em "failed" pelo StartLimitBurst.
+ExecStart=-/usr/bin/systemctl --user reset-failed ds-player.service
+ExecStart=/usr/bin/systemctl --user restart ds-player.service

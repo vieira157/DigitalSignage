@@ -319,10 +319,14 @@ class SymlinkPointer:
 
 class Engine:
     def __init__(self, layout: Layout, *, pointer=None, max_attempts: int = DEFAULT_MAX_ATTEMPTS,
-                 enforce_root: Optional[bool] = None, fault: Optional[Callable[[str], None]] = None):
+                 enforce_root: Optional[bool] = None, fault: Optional[Callable[[str], None]] = None,
+                 trust_anchor: Optional[Path] = None):
         if not 1 <= int(max_attempts) <= 100:
             raise EngineError("INVALID_POLICY", "max_attempts")
         self.layout = layout
+        # Parents are checked up to and including the anchor (default: "/").
+        # Only tests set it, to a root-owned base below a world-writable /tmp.
+        self.trust_anchor = Path(trust_anchor) if trust_anchor is not None else None
         self.pointer = pointer if pointer is not None else SymlinkPointer(layout)
         self.max_attempts = int(max_attempts)
         geteuid = getattr(os, "geteuid", None)
@@ -358,7 +362,12 @@ class Engine:
 
     def _check_trusted_dirs(self) -> None:
         for directory in (self.layout.state_dir, self.layout.releases, self.layout.opt_root):
-            for path in (directory, *directory.parents):
+            chain = [directory, *directory.parents]
+            if self.trust_anchor is not None:
+                if self.trust_anchor not in chain:
+                    raise EngineError("UNTRUSTED_DIR", f"{directory} outside trust anchor")
+                chain = chain[:chain.index(self.trust_anchor) + 1]
+            for path in chain:
                 info = os.lstat(path)
                 if stat.S_ISLNK(info.st_mode) or info.st_uid != 0 or info.st_mode & 0o022:
                     raise EngineError("UNTRUSTED_DIR", str(path))
@@ -524,7 +533,14 @@ class Engine:
                 fsync_dir(d)
                 os.chmod(d, 0o555)
             self._checkpoint("prepare:before_rename")
-            os.rename(staging, dest)
+            for attempt in range(20 if os.name == "nt" else 1):
+                try:
+                    os.rename(staging, dest)  # Linux: single attempt, never retried
+                    break
+                except PermissionError:
+                    if os.name != "nt" or attempt == 19:
+                        raise
+                    time.sleep(0.05)  # Windows scanners briefly hold new files
             fsync_dir(self.layout.releases)
         except BaseException:
             if staging.exists():
@@ -681,6 +697,37 @@ class Engine:
             state["min_version"] = version
             write_json_atomic(self.layout.state_file, state)
             return Result(Outcome.STABLE, state["active"], detail="min_version=" + version)
+
+    def prune(self) -> list:
+        """Delete sealed releases that are not active, previous, golden or current.
+
+        Runs only when reconciliation reports STABLE (no transaction in
+        flight), so a pending candidate can never be removed.  Unknown
+        entries (names that are not valid versions, symlinks, files) are
+        left untouched.
+        """
+        with self._locked():
+            result = self._reconcile()
+            if result.outcome != Outcome.STABLE:
+                return []
+            state = self._require_state()
+            kind, current = self.pointer.read()
+            keep = {state["active"], state.get("previous"), state["golden"], current}
+            removed = []
+            for path in sorted(self.layout.releases.iterdir()):
+                if path.name.startswith(".") or path.name in keep:
+                    continue
+                try:
+                    validate_version(path.name)
+                except EngineError:
+                    continue
+                if os.path.islink(path) or not path.is_dir():
+                    continue
+                _force_rmtree(path)
+                removed.append(path.name)
+            if removed:
+                fsync_dir(self.layout.releases)
+            return removed
 
     def status(self) -> dict:
         state, sp = self._load_state()

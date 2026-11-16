@@ -1772,10 +1772,10 @@ async def releases_upload(
         if not zipfile.is_zipfile(temp_target):
             raise HTTPException(status_code=415, detail="Assinatura ZIP inválida.")
         import tempfile
-        from player.player_release import unpack
+        from deploy.release_validation import unpack_any
         with tempfile.TemporaryDirectory(dir=UPLOAD_TEMP_DIR) as work:
             try:
-                unpack(temp_target, Path(work) / "payload", digest.hexdigest(), version)
+                unpack_any(temp_target, Path(work) / "payload", digest.hexdigest(), version)
             except (ValueError, KeyError, OSError, zipfile.BadZipFile) as exc:
                 raise HTTPException(400, "Pacote do Player inválido ou incompleto.") from exc
         if not signature or not signature.filename:
