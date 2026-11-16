@@ -269,3 +269,44 @@ def test_session_survives_pointer_swaps_under_load(rt):
         stop.set()
         _audit["active"] = False
         rt.stop(server, worker)
+
+
+def _fake_which(available):
+    return lambda name: f"/usr/bin/{name}" if name in available else None
+
+
+def test_firefox_is_default_with_kiosk_profile(rt, monkeypatch):
+    monkeypatch.setattr(rt.mod.shutil, "which", _fake_which({"firefox-esr", "chromium"}))
+    kind, path = rt.mod.browser_executable()
+    assert (kind, path) == ("firefox", "/usr/bin/firefox-esr")
+    command = rt.mod.browser_command(kind, path)
+    profile = rt.data / "firefox-profile"
+    assert command == [path, "--kiosk", "--no-remote", "--new-instance", "--profile", str(profile),
+                       rt.mod.BROWSER_URL]
+    prefs = (profile / "user.js").read_text(encoding="utf-8")
+    assert 'user_pref("media.autoplay.default", 0);' in prefs
+    assert 'user_pref("browser.sessionstore.resume_from_crash", false);' in prefs
+
+
+def test_browser_preference_and_fallback(rt, monkeypatch):
+    monkeypatch.setattr(rt.mod.shutil, "which", _fake_which({"firefox", "chromium"}))
+    monkeypatch.setattr(rt.mod, "PREFERRED_BROWSER", "chromium")
+    assert rt.mod.browser_executable() == ("chromium", "/usr/bin/chromium")
+    monkeypatch.setattr(rt.mod, "PREFERRED_BROWSER", "firefox")
+    monkeypatch.setattr(rt.mod.shutil, "which", _fake_which({"chromium-browser"}))
+    assert rt.mod.browser_executable() == ("chromium", "/usr/bin/chromium-browser")
+    monkeypatch.setattr(rt.mod.shutil, "which", _fake_which(set()))
+    assert rt.mod.browser_executable() == ("firefox", None)
+    assert rt.mod.gui_status()["available"] is False
+
+
+def test_firefox_process_is_recognized(rt, tmp_path, monkeypatch):
+    proc = tmp_path / "proc"
+    (proc / "123").mkdir(parents=True)
+    (proc / "123" / "cmdline").write_bytes(
+        b"/usr/lib/firefox-esr/firefox-esr\0--kiosk\0" + rt.mod.BROWSER_URL.encode() + b"\0")
+    (proc / "124").mkdir()
+    (proc / "124" / "cmdline").write_bytes(b"/usr/lib/firefox-esr/firefox-esr\0-contentproc\0")
+    real_path = rt.mod.Path
+    monkeypatch.setattr(rt.mod, "Path", lambda p, *a: real_path(proc) if p == "/proc" else real_path(p, *a))
+    assert rt.mod.signage_chromium_pids() == [123]

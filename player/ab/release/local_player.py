@@ -19,7 +19,8 @@ from pathlib import Path
 
 # ============================================================
 # DIGITAL SIGNAGE PLAYER — runtime A/B
-# Derivado do 3.2.1-stable (Chromium). Protocolo com o servidor mantido:
+# Derivado do 3.2.1-stable. Navegador: Firefox (padrão) ou Chromium
+# (DS_BROWSER=chromium). Protocolo com o servidor mantido:
 #   GET  /api/player/{tv}              GET /api/player/{tv}/cache-manifest
 #   POST /api/tv/heartbeat             GET /api/player/{tv}/commands
 #   POST /api/player/{tv}/commands/{id}/ack
@@ -103,6 +104,11 @@ NETWORK_WATCHDOG_STATE = Path("/var/lib/digital-signage/network-watchdog.json")
 # Comandos tratados exclusivamente pelo updater root (o Player não os executa
 # nem os confirma; não existe caminho usuário -> root).
 ROOT_COMMANDS = {"update_player", "reboot"}
+
+# Navegador: Firefox por padrão (menor consumo de RAM no Pi); Chromium como
+# alternativa com DS_BROWSER=chromium no player.env.
+PREFERRED_BROWSER = os.getenv("DS_BROWSER", "firefox").strip().lower()
+FIREFOX_PROFILE_DIR = DATA_DIR / "firefox-profile"
 
 # Perfil NOVO. Não reutiliza o perfil antigo do Chromium.
 BROWSER_PROFILE_DIR = Path.home() / ".config" / "chromium-digital-signage-v3"
@@ -834,8 +840,10 @@ def signage_chromium_pids() -> list[int]:
         except (OSError, PermissionError):
             continue
 
+        lowered = cmdline.lower()
+
         if (
-            "chromium" in cmdline.lower()
+            ("firefox" in lowered or "chromium" in lowered)
             and BROWSER_URL in cmdline
         ):
             pids.append(int(entry.name))
@@ -854,12 +862,13 @@ def gui_status() -> dict:
     display = os.getenv("DISPLAY", ":0")
     x_socket = Path("/tmp/.X11-unix") / ("X" + display.split(":")[-1].split(".")[0]) if ":" in display else None
     x11 = bool(x_socket and x_socket.exists())
-    executable = chromium_executable()
+    kind, executable = browser_executable()
     return {
         "available": bool((wayland or x11) and executable),
         "wayland": wayland,
         "x11": x11,
-        "chromium": executable or "",
+        "browser": kind,
+        "browser_path": executable or "",
     }
 
 
@@ -872,6 +881,76 @@ def chromium_executable() -> str | None:
         shutil.which("chromium")
         or shutil.which("chromium-browser")
     )
+
+
+def firefox_executable() -> str | None:
+    return shutil.which("firefox-esr") or shutil.which("firefox")
+
+
+def browser_executable() -> tuple[str, str | None]:
+    """(tipo, caminho). Firefox por padrão; DS_BROWSER=chromium inverte a preferência."""
+    order = ("chromium", "firefox") if PREFERRED_BROWSER == "chromium" else ("firefox", "chromium")
+    for kind in order:
+        path = firefox_executable() if kind == "firefox" else chromium_executable()
+        if path:
+            return kind, path
+    return order[0], None
+
+
+def write_firefox_prefs() -> None:
+    """Perfil dedicado de kiosk: autoplay liberado, sem primeira execução nem restauração."""
+    FIREFOX_PROFILE_DIR.mkdir(parents=True, exist_ok=True)
+    prefs = {
+        "media.autoplay.default": 0,
+        "media.autoplay.blocking_policy": 0,
+        "media.hardware-video-decoding.enabled": not DISABLE_HW_VIDEO_DECODE,
+        "browser.shell.checkDefaultBrowser": False,
+        "browser.startup.homepage_override.mstone": "ignore",
+        "browser.aboutwelcome.enabled": False,
+        "trailhead.firstrun.didSeeAboutWelcome": True,
+        "browser.sessionstore.resume_from_crash": False,
+        "browser.sessionstore.max_resumed_crashes": 0,
+        "toolkit.startup.max_resumed_crashes": -1,
+        "browser.tabs.warnOnClose": False,
+        "dom.disable_beforeunload": True,
+        "datareporting.policy.dataSubmissionEnabled": False,
+        "toolkit.telemetry.reportingpolicy.firstRun": False,
+        "app.update.auto": False,
+        "extensions.pocket.enabled": False,
+        "browser.translations.automaticallyPopup": False,
+    }
+    lines = [f"user_pref({json.dumps(k)}, {json.dumps(v)});" for k, v in prefs.items()]
+    (FIREFOX_PROFILE_DIR / "user.js").write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+
+def browser_command(kind: str, executable: str) -> list[str]:
+    if kind == "firefox":
+        write_firefox_prefs()
+        return [executable, "--kiosk", "--no-remote", "--new-instance",
+                "--profile", str(FIREFOX_PROFILE_DIR), BROWSER_URL]
+    BROWSER_PROFILE_DIR.mkdir(parents=True, exist_ok=True)
+    cleanup_browser_caches()
+    command = [
+        executable,
+        "--kiosk",
+        "--noerrdialogs",
+        "--disable-infobars",
+        "--disable-session-crashed-bubble",
+        "--autoplay-policy=no-user-gesture-required",
+        "--no-first-run",
+        "--no-default-browser-check",
+        "--password-store=basic",
+        "--disable-background-networking",
+        "--disable-sync",
+        "--disable-features=TranslateUI",
+        f"--user-data-dir={BROWSER_PROFILE_DIR}",
+    ]
+    if wayland_available():
+        command.append("--ozone-platform=wayland")
+    if DISABLE_HW_VIDEO_DECODE:
+        command.append("--disable-accelerated-video-decode")
+    command.extend(["--enable-logging=stderr", "--log-level=1", BROWSER_URL])
+    return command
 
 
 def wayland_available() -> bool:
@@ -954,11 +1033,11 @@ def start_chromium(reason: str) -> bool:
     global browser_last_restart_reason
     global browser_restart_count
 
-    executable = chromium_executable()
+    kind, executable = browser_executable()
 
     if not executable:
         browser_last_restart_reason = (
-            "Chromium não encontrado"
+            "Navegador não encontrado (firefox-esr/firefox/chromium)"
         )
         return False
 
@@ -983,48 +1062,16 @@ def start_chromium(reason: str) -> bool:
                 f"unix:path={bus}",
             )
 
-        if (
-            (runtime_dir / "wayland-0").exists()
-            and not env.get("WAYLAND_DISPLAY")
-        ):
-            env["WAYLAND_DISPLAY"] = "wayland-0"
+        if not env.get("WAYLAND_DISPLAY"):
+            sockets = sorted(runtime_dir.glob("wayland-[0-9]*"))
+            sockets = [s for s in sockets if not s.name.endswith(".lock")]
+            if sockets:  # labwc usa wayland-0; Wayfire, wayland-1
+                env["WAYLAND_DISPLAY"] = sockets[0].name
 
-    BROWSER_PROFILE_DIR.mkdir(
-        parents=True,
-        exist_ok=True,
-    )
+    if env.get("WAYLAND_DISPLAY") and kind == "firefox":
+        env["MOZ_ENABLE_WAYLAND"] = "1"
 
-    cleanup_browser_caches()
-
-    command = [
-        executable,
-        "--kiosk",
-        "--noerrdialogs",
-        "--disable-infobars",
-        "--disable-session-crashed-bubble",
-        "--autoplay-policy=no-user-gesture-required",
-        "--no-first-run",
-        "--no-default-browser-check",
-        "--password-store=basic",
-        "--disable-background-networking",
-        "--disable-sync",
-        "--disable-features=TranslateUI",
-        f"--user-data-dir={BROWSER_PROFILE_DIR}",
-    ]
-
-    if wayland_available():
-        command.append("--ozone-platform=wayland")
-
-    if DISABLE_HW_VIDEO_DECODE:
-        command.append(
-            "--disable-accelerated-video-decode"
-        )
-
-    command.extend([
-        "--enable-logging=stderr",
-        "--log-level=1",
-        BROWSER_URL,
-    ])
+    command = browser_command(kind, executable)
 
     try:
         with CHROMIUM_LOG.open(
@@ -1037,7 +1084,7 @@ def start_chromium(reason: str) -> bool:
                 "\n"
                 + "=" * 72
                 + "\n"
-                + f"Chromium start: "
+                + f"Browser start ({kind}): "
                 + time.strftime("%Y-%m-%d %H:%M:%S")
                 + "\n"
                 + f"reason={reason}\n"
