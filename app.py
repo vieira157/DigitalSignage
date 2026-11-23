@@ -11,6 +11,7 @@ import zipfile
 from zoneinfo import ZoneInfo
 import json
 import os
+import re
 import shutil
 import sqlite3
 import subprocess
@@ -172,21 +173,77 @@ def validate_web_destination(url):
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
+# Web items with a fallback image keep the existing version rule.
+WEB_MIN_PLAYER = "3.3.0-rc.1"
+# A web item without fallback image (filename == "") relies on the renderWeb()
+# that shows the page directly and advances on failure; Players without it
+# would show an empty screen. That is decided by the capability the Player
+# declares (heartbeat, signed package manifest), NEVER by version ordering:
+# parallel lines (3.3.0-rc.*, 3.4.0-ab.*) do not share one feature timeline.
+WEB_DIRECT_CAPABILITY = "web_direct"
+_CAPABILITY_RE = re.compile(r"[a-z][a-z0-9_]{0,31}\Z")
+
+
+def web_requirement(snapshot):
+    """None (no web items), "fallback" (all web items have a fallback image)
+    or "direct" (at least one web item without fallback)."""
+    items = snapshot.get("items", []) if isinstance(snapshot, dict) else []
+    web = [i for i in items if isinstance(i, dict) and i.get("content_type") == "web"]
+    if not web:
+        return None
+    return "direct" if any(not i.get("filename") for i in web) else "fallback"
+
+
+def tv_capabilities(conn, tv_id):
+    """Capabilities declared by the latest authenticated heartbeat of a TV.
+
+    Unknown, malformed or inconsistent telemetry means no capability: the
+    heartbeat must be the one recorded for the TV's current player_version.
+    """
+    row = conn.execute(
+        "SELECT tvs.player_version, tv_runtime_status.payload_json FROM tvs "
+        "LEFT JOIN tv_runtime_status ON tv_runtime_status.tv_id = tvs.tv_id WHERE tvs.tv_id=?",
+        (tv_id,)).fetchone()
+    if not row or not row[1]:
+        return set()
+    try:
+        payload = json.loads(row[1])
+    except (TypeError, ValueError):
+        return set()
+    values = payload.get("capabilities") if isinstance(payload, dict) else None
+    if (not isinstance(values, list) or len(values) > 32
+            or not all(isinstance(v, str) and _CAPABILITY_RE.fullmatch(v) for v in values)):
+        return set()
+    if str(payload.get("player_version") or "").strip()[:50] != (row[0] or ""):
+        return set()
+    return set(values)
+
+
 def require_web_compatibility(conn, snapshot, tv_ids):
-    if not any(i.get("content_type") == "web" for i in snapshot.get("items", [])):
+    required = web_requirement(snapshot)
+    if required is None:
         return
     for item in snapshot["items"]:
         if item.get("content_type") == "web":
             validate_web_destination(item.get("web_url"))
     from player.player_release import version_key
-    for tv_id in tv_ids:
+    for tv_id in sorted(tv_ids):
         row = conn.execute("SELECT player_version FROM tvs WHERE tv_id=?", (tv_id,)).fetchone()
+        reported = row[0] if row else None
+        if required == "direct":
+            if WEB_DIRECT_CAPABILITY in tv_capabilities(conn, tv_id):
+                continue
+            raise HTTPException(status_code=409, detail=(
+                f"A Tela {tv_id} (Player {reported or 'desconhecido, sem heartbeat'}) não declarou a capacidade "
+                f"{WEB_DIRECT_CAPABILITY}; URL sem imagem de contingência não pode ser exibida por ela. "
+                "Adicione uma imagem de contingência à página web ou atualize o Player desta Tela "
+                "para uma versão que declare essa capacidade."))
         try:
-            supported = row and version_key(row[0]) >= version_key("3.3.0-rc.1")
+            supported = bool(reported) and version_key(reported) >= version_key(WEB_MIN_PLAYER)
         except (ValueError, TypeError):
-            supported = False
+            supported = False  # missing heartbeat or unknown version
         if not supported:
-            raise HTTPException(status_code=409, detail="Publicação web exige Player 3.3.0-rc.1 ou superior: " + tv_id)
+            raise HTTPException(status_code=409, detail=f"Publicação web exige Player {WEB_MIN_PLAYER} ou superior: " + tv_id)
 
 
 def build_playlist_snapshot(conn, playlist_id: int):
@@ -293,6 +350,8 @@ def snapshot_to_player_playlist(
 
         if content_type not in {"image", "video", "web"} or not isinstance(filename, str):
             continue
+        if not filename and content_type != "web":
+            continue
 
         pages = []
         if content_type == "image":
@@ -313,7 +372,8 @@ def snapshot_to_player_playlist(
                 "name": item.get("content_name") or "Conteúdo",
                 "filename": filename,
                 "content_type": content_type,
-                "url": "/media/" + filename.replace("\\", "/"),
+                # A web item without fallback has no local media: url is None.
+                "url": "/media/" + filename.replace("\\", "/") if filename else None,
                 "pages": pages,
                 "web_url": validate_web_destination(item.get("web_url")) if content_type == "web" else None,
                 "web_timeout": item.get("web_timeout") or 10,
@@ -2059,6 +2119,9 @@ def safe_media_path(relative_path):
 
 def content_for_media_path(conn, relative_path: str):
     normalized = Path(relative_path.replace("\\", "/")).as_posix().lstrip("/")
+    if not normalized or normalized == ".":
+        # Web items without fallback store filename == "": never match the media root.
+        return None
     for row in conn.execute(
         "SELECT id, filename, pages_json, archived_at FROM contents"
     ):
@@ -2875,31 +2938,37 @@ async def upload_content(
 
 @app.post("/admin/web")
 def save_web_content(request: Request, name: str = Form(...), url: str = Form(...),
-                     fallback_id: int = Form(...), timeout: int = Form(10), content_id: int = Form(0)):
+                     fallback_id: int = Form(0), timeout: int = Form(10), content_id: int = Form(0)):
     user = require_role(request, "editor")
     validate_web_destination(url)
     if not name.strip() or not 1 <= timeout <= 60:
         raise HTTPException(400, "Nome e timeout de 1 a 60 segundos são obrigatórios.")
-    require_content_access(request, fallback_id)
+    # The fallback image is optional: 0 (or absent) means "no fallback".
+    if fallback_id:
+        require_content_access(request, fallback_id)
     if content_id:
         require_content_access(request, content_id, "editor")
     with closing(get_db()) as conn:
-        fallback = conn.execute("SELECT * FROM contents WHERE id=? AND content_type='image' AND archived_at IS NULL", (fallback_id,)).fetchone()
-        if not fallback:
-            raise HTTPException(400, "Selecione uma imagem ativa de contingência.")
         if content_id and not conn.execute("SELECT 1 FROM contents WHERE id=? AND content_type='web'", (content_id,)).fetchone():
             raise HTTPException(404, "Página web não encontrada.")
-        source = safe_media_path(fallback["filename"])
-        filename = "uploads/" + uuid.uuid4().hex + source.suffix
-        shutil.copyfile(source, safe_media_path(filename))
-        # Each web item owns an immutable fallback, independent of later image edits.
+        filename = ""
+        if fallback_id:
+            fallback = conn.execute("SELECT * FROM contents WHERE id=? AND content_type='image' AND archived_at IS NULL", (fallback_id,)).fetchone()
+            if not fallback:
+                raise HTTPException(400, "A imagem de contingência escolhida não está ativa.")
+            source = safe_media_path(fallback["filename"])
+            filename = "uploads/" + uuid.uuid4().hex + source.suffix
+            shutil.copyfile(source, safe_media_path(filename))
+        # Each web item owns an immutable fallback copy, independent of later image edits.
+        # filename == "" stores a web item without fallback (column stays NOT NULL).
         if content_id:
             conn.execute("UPDATE contents SET name=?,web_url=?,web_timeout=?,filename=? WHERE id=?",
                          (name.strip(), url, timeout, filename, content_id))
         else:
             content_id = conn.execute("INSERT INTO contents(name,filename,content_type,created_at,owner_user_id,web_url,web_timeout) VALUES(?,?,'web',?,?,?,?)",
                                      (name.strip(), filename, time.time(), require_user(request)["id"], url, timeout)).lastrowid
-        audit_event(conn, request, "content.web.save", "content", str(content_id), "Página web e contingência")
+        audit_event(conn, request, "content.web.save", "content", str(content_id),
+                    "Página web e contingência" if filename else "Página web sem contingência")
         conn.commit()
     return RedirectResponse("/gallery", status_code=303)
 
@@ -4606,7 +4675,7 @@ def player_cache_manifest(request: Request, tv_id: str):
             filename = item.get("filename")
             content_type = item.get("content_type")
 
-            if content_type in {"video", "web"} and isinstance(filename, str):
+            if content_type in {"video", "web"} and isinstance(filename, str) and filename:
                 resources.add(media_url(filename))
 
             elif content_type == "image":
@@ -4778,8 +4847,19 @@ def release_command_args(conn, tv_id, rel):
     if rel["status"] not in {"approved", "stable"}:
         raise HTTPException(409, "Aprove a release antes de autorizar dispositivos.")
     from player.player_release import version_key
+    from player.ab.package import PackageError, manifest_capabilities
+    try:
+        release_capabilities = manifest_capabilities(metadata)
+    except PackageError:
+        release_capabilities = set()
     for publication in conn.execute("SELECT snapshot_json FROM playlist_publications WHERE playlist_id IN (SELECT playlist_id FROM tv_playlists WHERE tv_id=? UNION SELECT playlist_id FROM schedules WHERE tv_id=?)", (tv_id, tv_id)):
-        if any(i.get("content_type") == "web" for i in json.loads(publication[0]).get("items", [])) and version_key(rel["version"]) < version_key("3.3.0-rc.1"):
+        required = web_requirement(json.loads(publication[0]))
+        if required == "direct" and WEB_DIRECT_CAPABILITY not in release_capabilities:
+            raise HTTPException(409, (
+                f"A Tela {tv_id} recebe URL sem imagem de contingência; a versão {rel['version']} não declara a "
+                f"capacidade {WEB_DIRECT_CAPABILITY} no manifest assinado e não pode ser instalada. Adicione "
+                "contingência às páginas web dessa playlist, publique e sincronize antes."))
+        if required == "fallback" and version_key(rel["version"]) < version_key(WEB_MIN_PLAYER):
             raise HTTPException(409, "Publique e sincronize uma playlist sem web antes de fazer downgrade.")
     args = {
         "version": rel["version"],
@@ -5235,7 +5315,10 @@ def gallery_page(
                 "validation_message": "Formato legado não suportado; o arquivo não será reproduzido.",
             }
         elif row["content_type"] == "web":
-            metadata = {"validation_status": "warning", "validation_message": "Página externa: prévia mostra a contingência; renderização depende do destino."}
+            metadata = {"validation_status": "warning", "validation_message": (
+                "Página externa: prévia mostra a contingência; renderização depende do destino."
+                if row["filename"] else
+                "Página externa sem contingência: exibida diretamente na TV; somente Telas cujo Player declara a capacidade web_direct podem recebê-la (as demais são bloqueadas na publicação, atribuição, agendamento e entrega). Renderização depende do destino.")}
         else:
             metadata = ensure_content_metadata(
                 conn,
@@ -5287,7 +5370,7 @@ def gallery_page(
             "url":
                 media_url(
                     row["filename"]
-                ),
+                ) if row["filename"] else "",
 
             "size_bytes":
                 metadata.get(
@@ -5419,7 +5502,7 @@ def playlists_page(request: Request):
                 "content_type": item["content_type"],
                 "original_filename": item["original_filename"],
                 "filename": item["filename"],
-                "url": media_url(item["filename"]),
+                "url": media_url(item["filename"]) if item["filename"] else "",
             })
 
         draft_snapshot = build_playlist_snapshot(
@@ -6253,7 +6336,7 @@ def preview_playlist(
                 "id": row["content_id"],
                 "name": row["content_name"],
                 "content_type": row["content_type"],
-                "url": media_url(row["filename"]),
+                "url": media_url(row["filename"]) if row["filename"] else "",
             }
         })
 
@@ -6351,9 +6434,11 @@ def restore_playlist_version(request: Request, playlist_id: int, version: int):
         if not content: continue
         if item.get("content_type") == "web" and (content["web_url"] != item.get("web_url") or content["filename"] != item.get("filename") or content["web_timeout"] != item.get("web_timeout")):
             validate_web_destination(item.get("web_url"))
-            source = safe_media_path(item["filename"])
-            filename = "uploads/" + uuid.uuid4().hex + source.suffix
-            shutil.copyfile(source, safe_media_path(filename))
+            filename = ""
+            if item.get("filename"):
+                source = safe_media_path(item["filename"])
+                filename = "uploads/" + uuid.uuid4().hex + source.suffix
+                shutil.copyfile(source, safe_media_path(filename))
             content_id = conn.execute("INSERT INTO contents(name,filename,content_type,created_at,owner_user_id,web_url,web_timeout) VALUES(?,?,'web',?,?,?,?)",
                 (item.get("content_name") or "Página restaurada", filename, time.time(), require_user(request)["id"], item["web_url"], item.get("web_timeout") or 10)).lastrowid
         conn.execute(

@@ -29,7 +29,16 @@ from pathlib import Path
 # sem atualização pelo usuário (o updater root trata update_player/reboot).
 # ============================================================
 
-PLAYER_VERSION = "3.4.0-ab.1"
+PLAYER_VERSION = "3.4.0-ab.4"
+
+# Capacidades declaradas ao servidor (heartbeat, /health e manifest do pacote,
+# gravado pelo builder a partir desta constante). O servidor decide por
+# capacidade, nunca por número de versão.
+#   web_direct: renderWeb() exibe a URL sem imagem de contingência obrigatória
+#               (contingência só após falha; sem contingência, avanço/mensagem).
+#               Só pode ser declarada junto com essa implementação do
+#               player_local.html (tests/test_ab_web_playback.*).
+PLAYER_CAPABILITIES = ("web_direct",)
 
 # Sem padrões de laboratório embutidos: a configuração vem de
 # /etc/ds-player/player.env (EnvironmentFile da unit).
@@ -1753,6 +1762,7 @@ def send_heartbeat() -> None:
         ),
         "browser_running": browser_running(),
         "player_version": PLAYER_VERSION,
+        "capabilities": list(PLAYER_CAPABILITIES),
         # Exigidos pelo gate de compatibilidade do servidor (release_command_args).
         "architecture": platform.machine().lower(),
         "python_version": f"{sys.version_info[0]}.{sys.version_info[1]}",
@@ -1907,6 +1917,7 @@ def health_sections(live: dict) -> dict:
         },
         "release": {
             "version": PLAYER_VERSION,
+            "capabilities": list(PLAYER_CAPABILITIES),
             "release_dir": str(RELEASE_DIR),
             "ab_managed": AB_MANAGED,
             "pointer_at_start": POINTER_AT_START,
@@ -2243,6 +2254,7 @@ class PlayerHandler(BaseHTTPRequestHandler):
             "status": "ok",
             "tv_id": TV_ID,
             "player_version": PLAYER_VERSION,
+            "capabilities": list(PLAYER_CAPABILITIES),
             "server_base": SERVER_BASE,
             "sync_ok": last_sync_ok,
             "sync_in_progress": sync_in_progress,

@@ -62,6 +62,16 @@ function play(){
         return;
     }
 
+    if (content.content_type === 'web' && !content.url) {
+        // Web page without fallback: the preview does not embed external sites.
+        const note = document.createElement('div');
+        note.id = 'empty';
+        note.textContent = `Página web: ${content.name || ''} · exibida diretamente na TV`;
+        stage.appendChild(note);
+        timer = setTimeout(next, (Number(item.duration_sec) || 10) * 1000);
+        return;
+    }
+
     const img = document.createElement('img');
     img.src = content.url;
     img.alt = content.name || '';

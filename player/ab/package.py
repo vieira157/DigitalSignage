@@ -11,7 +11,12 @@ Package = ZIP of regular files only, with ``manifest.json`` declaring:
      "target": {"os": "linux", "python_min": "3.11",
                 "architectures": ["aarch64", "armv7l", "x86_64"]},
      "entrypoint": "local_player.py",
+     "capabilities": ["web_direct", ...],       # optional; copied from PLAYER_CAPABILITIES
      "files": {"<path>": "<sha256>", ...}}      # every member except manifest
+
+``capabilities`` is validated for format only (unique lowercase identifiers),
+never against a fixed list: an updater that cannot update itself must still
+accept packages that declare capabilities introduced later.
 
 The package never carries installer, sudoers, units or updater code: those
 are installed administratively (bootstrap/install_player.sh).
@@ -22,6 +27,7 @@ import hashlib
 import io
 import json
 import os
+import re
 import stat
 import zipfile
 from pathlib import Path
@@ -39,6 +45,8 @@ MAX_RATIO = 200
 ARCHITECTURES = {"aarch64", "armv7l", "x86_64"}
 FORBIDDEN_NAMES = {"player.env", "sudoers"}
 FORBIDDEN_PREFIXES = ("media/", "cache/", "logs/", "state", "etc/", "systemd/")
+CAPABILITY_RE = re.compile(r"[a-z][a-z0-9_]{0,31}\Z")
+MAX_CAPABILITIES = 32
 
 
 class PackageError(Exception):
@@ -73,6 +81,7 @@ def validate_manifest(manifest, expected_version: str | None = None) -> dict:
         raise PackageError("PKG_TARGET", "invalid target compatibility")
     if manifest.get("entrypoint") != "local_player.py":
         raise PackageError("PKG_ENTRYPOINT", "entrypoint must be local_player.py")
+    validate_capabilities(manifest.get("capabilities", []))
     files = manifest.get("files")
     if not isinstance(files, dict) or "local_player.py" not in files:
         raise PackageError("PKG_INVENTORY", "files inventory missing")
@@ -85,6 +94,22 @@ def validate_manifest(manifest, expected_version: str | None = None) -> dict:
             raise PackageError("PKG_INVENTORY", "invalid digest for " + name)
         _forbidden(name)
     return manifest
+
+
+def validate_capabilities(values) -> list[str]:
+    """Format check only: list of unique identifiers (see module docstring)."""
+    if (not isinstance(values, (list, tuple)) or len(values) > MAX_CAPABILITIES
+            or not all(isinstance(v, str) and CAPABILITY_RE.fullmatch(v) for v in values)
+            or len(set(values)) != len(values)):
+        raise PackageError("PKG_CAPABILITIES", "capabilities must be unique lowercase identifiers")
+    return list(values)
+
+
+def manifest_capabilities(manifest) -> set[str]:
+    """Capabilities of a validated ab-1 manifest; empty for RC/legacy packages."""
+    if not is_ab_manifest(manifest):
+        return set()
+    return set(validate_capabilities(manifest.get("capabilities", [])))
 
 
 def _forbidden(name: str) -> None:
@@ -206,6 +231,8 @@ def build_package(source: Path, output: Path, version: str, *, channel="stable",
     declared = _declared_player_version(files.get("local_player.py"))
     if declared != version:
         raise PackageError("PKG_VERSION", f"PLAYER_VERSION {declared!r} differs from {version}")
+    # The signed manifest always mirrors what the runtime itself declares.
+    manifest["capabilities"] = sorted(validate_capabilities(list(_declared_capabilities(files["local_player.py"]))))
     validate_manifest(manifest, version)
     buffer = io.BytesIO()
     with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED) as archive:
@@ -228,6 +255,17 @@ def _declared_player_version(path):
     values = [ast.literal_eval(n.value) for n in tree.body if isinstance(n, ast.Assign)
               and any(isinstance(t, ast.Name) and t.id == "PLAYER_VERSION" for t in n.targets)]
     return values[0] if len(values) == 1 else None
+
+
+def _declared_capabilities(path) -> tuple:
+    """PLAYER_CAPABILITIES literal of the runtime; absent means none."""
+    import ast
+    tree = ast.parse(Path(path).read_text(encoding="utf-8"))
+    values = [ast.literal_eval(n.value) for n in tree.body if isinstance(n, ast.Assign)
+              and any(isinstance(t, ast.Name) and t.id == "PLAYER_CAPABILITIES" for t in n.targets)]
+    if len(values) > 1:
+        raise PackageError("PKG_CAPABILITIES", "PLAYER_CAPABILITIES declared more than once")
+    return tuple(values[0]) if values else ()
 
 
 def main(argv=None) -> int:

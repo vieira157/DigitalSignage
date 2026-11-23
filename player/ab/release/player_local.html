@@ -91,6 +91,7 @@
     const STATE_POLL_MS = 5000;
     const TELEMETRY_MS = 1000;
     const IMAGE_DEFAULT_SECONDS = 10;
+    const WEB_FAILURE_ADVANCE_MS = 2000;
 
     const DEBUG = new URLSearchParams(
         location.search
@@ -527,13 +528,15 @@
     // /web-probe confirmar que o site pode ser embutido; até lá, mostra a
     // imagem de fallback do conteúdo.
     function renderWeb(content, durationSec, token) {
+        // The page itself is the content. Nothing is painted while it loads
+        // (neutral stage, previous item already removed); the optional
+        // fallback image is shown only after a failure, never during normal
+        // playback.
         const container = document.createElement("div");
-        const fallback = new Image();
-        fallback.className = "media";
-        if (content.url) fallback.src = content.url;
-        container.appendChild(fallback);
         swapNode(container);
         scheduleNext(durationSec);
+        const loadSeconds = Math.max(1, Math.min(60, Number(content.web_timeout) || 10));
+        const durationMs = Math.max(1, Number(durationSec) || IMAGE_DEFAULT_SECONDS) * 1000;
         const frame = document.createElement("iframe");
         frame.className = "media";
         frame.style.border = "0";
@@ -542,17 +545,42 @@
         frame.setAttribute("sandbox", "allow-scripts allow-same-origin");
         frame.setAttribute("allow", "autoplay 'none'; camera 'none'; microphone 'none'; geolocation 'none'");
         let expired = false;
+        let timeout = null;
         const controller = new AbortController();
         const active = () => !expired && token === renderToken;
         const failed = reason => {
             if (!active()) return;
-            frame.remove();
             expired = true;
+            clearTimeout(timeout);
+            clearTimeout(probeTimeout);
+            controller.abort();
+            frame.remove();
             renderState = reason;
             reportPlayback(true);
+            if (content.url) {
+                // Optional fallback configured for this item: shown for the
+                // rest of the scheduled duration.
+                const fallback = new Image();
+                fallback.className = "media";
+                fallback.alt = "";
+                fallback.src = content.url;
+                container.appendChild(fallback);
+                return;
+            }
+            if (playlist().length > 1) {
+                // No fallback: do not hold an empty screen; move on like a
+                // failed image does, never later than the scheduled end.
+                const remaining = itemStartedAt * 1000 + durationMs - Date.now();
+                clearItemTimer();
+                itemTimer = setTimeout(nextItem, Math.max(0, Math.min(WEB_FAILURE_ADVANCE_MS, remaining)));
+                return;
+            }
+            // Single web item: neutral message; the scheduled duration is the
+            // retry interval (no fast error loop).
+            showMessage("Página indisponível no momento.");
         };
-        const timeout = setTimeout(() => failed("web_timeout"),
-            Math.max(1, Math.min(60, Number(content.web_timeout) || 10)) * 1000);
+        // The local probe has its own timeout (web_timeout); this bounds a stuck request.
+        const probeTimeout = setTimeout(() => failed("web_timeout"), (loadSeconds + 5) * 1000);
         const blocked = event => {
             if (event.violatedDirective.startsWith("frame-src")) failed("web_blocked");
         };
@@ -569,6 +597,7 @@
             expired = true;
             controller.abort();
             clearTimeout(timeout);
+            clearTimeout(probeTimeout);
             frame.onload = frame.onerror = null;
             document.removeEventListener("securitypolicyviolation", blocked);
             frame.remove();
@@ -579,8 +608,11 @@
             .then(response => { if (!response.ok) throw new Error("probe"); return response.json(); })
             .then(result => {
                 if (!active()) return;
+                clearTimeout(probeTimeout);
                 if (result.status !== "accessible") { failed("web_" + result.status); return; }
                 renderState = "web_accessible";
+                // The load timeout covers only the page load, not the probe.
+                timeout = setTimeout(() => failed("web_timeout"), loadSeconds * 1000);
                 frame.src = result.url;
                 container.appendChild(frame);
             }).catch(() => { if (active()) failed("web_unavailable"); });

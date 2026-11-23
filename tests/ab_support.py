@@ -15,7 +15,7 @@ from player.ab import package as abpkg
 
 ROOT = Path(__file__).resolve().parents[1]
 RUNTIME_SRC = ROOT / "player" / "ab" / "release"
-RUNTIME_VERSION = "3.4.0-ab.1"
+RUNTIME_VERSION = "3.4.0-ab.4"
 
 
 def openssl() -> str | None:

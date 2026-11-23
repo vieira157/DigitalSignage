@@ -24,7 +24,7 @@ from player.ab import package as abpkg
 from player.ab import signature as absig
 import ab_support as sup
 
-A, B, C = sup.RUNTIME_VERSION, "3.4.0-ab.2", "3.4.0-ab.3"
+A, B, C = sup.RUNTIME_VERSION, "3.4.0-ab.40", "3.4.0-ab.41"  # B, C: synthetic later versions
 TV = "TV-LAB01"
 pytestmark = pytest.mark.skipif(not sup.openssl(), reason="openssl unavailable")
 
