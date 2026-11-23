@@ -90,8 +90,14 @@ TV_ID="$(printf '%s' "$TV_ID" | tr '[:lower:]' '[:upper:]')"
 [[ "$PLAYER_USER" =~ ^[a-z_][a-z0-9_-]{0,31}$ && "$PLAYER_USER" != "root" ]] || die "--player-user inválido"
 for f in "$PACKAGE" "$SIGNATURE" "$PUBLIC_KEY"; do [[ -f "$f" && ! -L "$f" ]] || die "arquivo ausente: ${f:-<vazio>}"; done
 [[ "$KEY_FINGERPRINT" =~ ^[0-9a-f]{64}$ ]] || die "--release-key-fingerprint deve ser SHA-256 (64 hex) informado pelo administrador"
-for f in player/ds_updater.py player/ab/engine.py player/ab/package.py player/ab/signature.py \
-         player/ab/systemd/user/ds-player.service player/ab/systemd/system/ds-updater.service; do
+# Every source file the installer uses (copied as root into /usr/local/lib and /etc/systemd).
+SOURCE_FILES=(player/ds_updater.py player/ab/__init__.py player/ab/engine.py player/ab/package.py
+              player/ab/signature.py
+              player/ab/systemd/system/ds-updater.service player/ab/systemd/system/ds-updater.timer
+              player/ab/systemd/system/ds-updater-boot.service
+              player/ab/systemd/user/ds-player.service player/ab/systemd/user/ds-player-restart.path
+              player/ab/systemd/user/ds-player-restart.service)
+for f in "${SOURCE_FILES[@]}"; do
   [[ -f "$SOURCE_DIR/$f" ]] || die "fonte incompleta: $SOURCE_DIR/$f"
 done
 # Caminhos absolutos e cwd neutro: o Python embutido (stdin) não pode importar
@@ -108,6 +114,59 @@ if [[ -z "$TEST_ROOT" ]]; then
   [[ "$SYSTEMD_VERSION" -ge 248 ]] || die "systemd >= 248 exigido (systemctl --user -M); encontrado $SYSTEMD_VERSION"
   id "$PLAYER_USER" >/dev/null 2>&1 || die "usuário $PLAYER_USER inexistente: crie-o (sessão gráfica/autologin) antes de instalar"
 fi
+
+# --- 0. Cópia protegida -------------------------------------------------------
+# Pacote, assinatura, chave pública e as fontes do updater/units são copiados
+# AGORA para um diretório privado do usuário efetivo (root, 0700). Fingerprint,
+# assinatura, extração e instalação usam somente essas cópias: os caminhos de
+# origem não são relidos depois de verificados (sem TOCTOU entre conferir e usar).
+# As fontes não são assinadas; por isso precisam vir de uma árvore que nenhum
+# outro usuário possa alterar (ex.: /root/ds-src, extraída do kit conferido).
+EFFECTIVE_UID="$(id -u)"
+PRIV=""
+cleanup() {
+  if [[ -n "$PRIV" && -d "$PRIV" && "$(basename -- "$PRIV")" == ds-install.* ]]; then
+    rm -rf -- "$PRIV" || echo "AVISO: não foi possível remover $PRIV" >&2
+  fi
+}
+trap cleanup EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
+PRIV="$(mktemp -d "${TMPDIR:-/tmp}/ds-install.XXXXXXXX")" || die "não foi possível criar o diretório protegido"
+chmod 0700 "$PRIV"
+[[ ! -L "$PRIV" && "$(stat -c '%u %a' -- "$PRIV")" == "$EFFECTIVE_UID 700" ]] || die "diretório protegido inseguro: $PRIV"
+
+# Arquivo e todos os diretórios acima: do usuário efetivo ou de root e sem
+# escrita para grupo/outros (diretório com sticky bit, como /tmp, é aceito).
+not_writable_by_others() {
+  local path="$1" owner perm
+  while :; do
+    [[ ! -L "$path" ]] || return 1
+    read -r owner perm < <(stat -c '%u %a' -- "$path") || return 1
+    [[ "$owner" == 0 || "$owner" == "$EFFECTIVE_UID" ]] || return 1
+    if (( 8#$perm & 8#022 )); then
+      [[ -d "$path" ]] && (( 8#$perm & 8#1000 )) || return 1
+    fi
+    [[ "$path" == / ]] && return 0
+    path="$(dirname -- "$path")"
+  done
+}
+snapshot() {
+  cp -P -- "$1" "$2" 2>/dev/null && [[ -f "$2" && ! -L "$2" ]] || die "cópia protegida falhou: $1"
+  chmod 0600 "$2"
+}
+snapshot "$PACKAGE" "$PRIV/package.zip"
+snapshot "$SIGNATURE" "$PRIV/package.zip.sig"
+snapshot "$PUBLIC_KEY" "$PRIV/release-public.pem"
+for f in "${SOURCE_FILES[@]}"; do
+  not_writable_by_others "$SOURCE_DIR/$f" \
+    || die "fonte $SOURCE_DIR/$f pode ser alterada por outro usuário (dono ou permissões): use uma cópia de root, ex.: /root/ds-src"
+  mkdir -p "$PRIV/src/$(dirname -- "$f")"
+  snapshot "$SOURCE_DIR/$f" "$PRIV/src/$f"
+done
+PACKAGE="$PRIV/package.zip"; SIGNATURE="$PRIV/package.zip.sig"
+PUBLIC_KEY="$PRIV/release-public.pem"; SOURCE_DIR="$PRIV/src"
 
 # --- 1. Chave pública: confiança administrativa, nunca TOFU -------------------
 ACTUAL_FP="$(openssl pkey -pubin -in "$PUBLIC_KEY" -outform DER 2>/dev/null | sha256sum | awk '{print $1}')"

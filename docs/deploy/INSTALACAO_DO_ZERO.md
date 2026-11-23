@@ -32,11 +32,15 @@ instalação e o painel recusa o cadastro da release.
 ### Cópia segura para a máquina
 
 O instalador do Player roda como root e copia para `/usr/local/lib` código que
-executará como root; ele também confere a assinatura do pacote antes de pedir
-o código de provisionamento e só depois extrai o pacote. Por isso o kit deve
-ficar num diretório que **somente root** pode alterar, do início ao fim da
-instalação. Nunca execute a partir de uma pasta do usuário do Player ou de
-`/tmp` copiada por outro usuário.
+executará como root. Logo no início ele copia o pacote, a assinatura, a chave
+pública e as fontes do updater e das units para um diretório privado (root,
+0700, removido ao final, inclusive em falha ou interrupção) e confere
+fingerprint, assinatura, extração e instalação **somente sobre essas cópias**.
+As fontes do updater não são assinadas: o instalador recusa fontes (ou
+diretórios acima delas) que pertençam a outro usuário, que grupo/outros possam
+gravar ou que sejam links simbólicos. Por isso o kit deve ficar num diretório
+que **somente root** pode alterar. Nunca execute a partir de uma pasta do
+usuário do Player ou de `/tmp` copiada por outro usuário.
 
 Transfira o kit (ex.: `scp -r kit usuario@IP:ds-kit-transferencia`) e, como root:
 

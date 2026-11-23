@@ -50,6 +50,8 @@ fingerprint DER da chave: ______  data: ______  responsável: ______
 | P3 | Pacotes apt (`python3 firefox-esr openssl`); Python ≥ 3.11; systemd ≥ 248 | versões | PENDENTE |
 | P4 | Tela cadastrada e código de provisionamento gerado | painel | PENDENTE |
 | P5 | Instalador com `--http` a partir de `/root/ds-src` e `/root/ds-kit` | saída do instalador | PENDENTE |
+| P5a | Instalador recusa fonte gravável por grupo/outros (ex.: cópia em pasta do usuário) sem gravar nada | mensagem "pode ser alterada por outro usuário"; `/etc/ds-player` inexistente | PENDENTE |
+| P5b | Nenhum `ds-install.*` restante em `/tmp` após sucesso ou falha | `ls -d /tmp/ds-install.*` vazio | PENDENTE |
 | P6 | Fingerprint errado recusado sem gravar nada | mensagem do instalador; `/etc/ds-player` inexistente | PENDENTE |
 | P7 | Chave instalada: `/etc/ds-player/trust/release-public.pem` root 0644; `player.env` root:usuário 0640 | `stat` | PENDENTE |
 | P8 | `ds-player.service` ativo; `ds-updater.timer` e `ds-updater-boot.service` habilitados; linger | `systemctl` | PENDENTE |
@@ -73,7 +75,7 @@ Ignorados na estação Windows; devem ser executados no Linux de homologação
 |---|---|---|
 | `test_ab_engine.py` (4) | symlinks reais | PENDENTE |
 | `test_ab_runtime.py` (3) | symlinks reais | PENDENTE |
-| `test_ab_install.py` (5) | instalador em root de teste (Linux, bash, openssl) | PENDENTE |
+| `test_ab_install.py` (14) | instalador em root de teste (Linux, bash, openssl), inclusive cópia protegida, troca da origem após a verificação, fontes alteráveis, limpeza em sucesso/falha/interrupção e ZIP traversal | PENDENTE |
 | `test_ab_root.py` (5) | UID 0 | PENDENTE |
 | `test_ab_updater.py` (1) | identidade real em `/proc` | PENDENTE |
 | `test_ab_signature_audit.py` (1) | chave de confiança como symlink | PENDENTE |
