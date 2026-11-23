@@ -30,6 +30,10 @@ DATA = Path("/var/lib/digital-signage")
 ENV = Path("/etc/digital-signage/server.env")
 BACKUPS = Path("/var/backups/digital-signage")
 SERVICE = "digital-signage.service"
+# Backward-compatible default only for health probes without a readable server.env.
+DEFAULT_PUBLIC_BASE = "http://signage.amb.local"
+NGINX_TEMPLATE_NAME = "nginx-digital-signage.conf.template"
+HOSTNAME = re.compile(r"(?=.{1,253}\Z)[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*\Z")
 EXPECTED = {
     "DS_DB_FILE": (DATA / "digital_signage.db").as_posix(),
     "DS_MEDIA_DIR": (DATA / "media").as_posix(),
@@ -71,12 +75,76 @@ def read_env(path):
     return values
 
 
-def validate_env(path=ENV):
-    values = read_env(path)
-    if any(values.get(key) != value for key, value in EXPECTED.items()):
-        raise ValueError("Configure os três caminhos de dados canônicos")
+def transport_module():
+    """The application's single transport policy (stdlib only, no app import)."""
+    root = str(Path(__file__).resolve().parents[2])
+    if root not in sys.path:
+        sys.path.insert(0, root)
+    from deploy import lab_transport
+    return lab_transport
+
+
+class TransportNotConfigured(ValueError):
+    """server.env predates DS_TRANSPORT (only this case may fall back to legacy rules)."""
+
+
+def transport_of(values):
+    if not values.get("DS_TRANSPORT"):
+        raise TransportNotConfigured("Defina DS_TRANSPORT=http ou https e DS_PUBLIC_BASE_URL no server.env")
+    try:
+        policy = transport_module().transport_policy(values)
+    except ValueError as exc:
+        raise ValueError("Transporte inconsistente: " + str(exc)) from exc
+    if policy.lab_http:
+        raise ValueError("server.env de produção não usa DS_LAB_ALLOW_HTTP; use DS_TRANSPORT=http")
+    return policy
+
+
+def legacy_transport_of(values):
+    """Pre-T1 server.env (no DS_TRANSPORT): accepted only under its original rules."""
     if values.get("DS_COOKIE_SECURE") != "0":
         raise ValueError("Este ambiente HTTP exige DS_COOKIE_SECURE=0")
+    try:
+        policy = transport_module().transport_policy(values)
+    except ValueError as exc:
+        raise ValueError("Transporte inconsistente: " + str(exc)) from exc
+    if policy.lab_http:
+        raise ValueError("server.env de produção não usa DS_LAB_ALLOW_HTTP; use DS_TRANSPORT=http")
+    return policy
+
+
+def validate_env(path=ENV):
+    """Strict validation (installation, preflight): explicit transport required."""
+    values = _validate_common(read_env(path))
+    transport_of(values)
+    return values
+
+
+def validate_operational_env(path=ENV):
+    """Backup, restore and update keep working with a pre-T1 server.env.
+
+    The preflight (strict) still reports the missing transport, so the operator
+    is told to run configure-transport once this version is installed.
+    """
+    values = _validate_common(read_env(path))
+    if values.get("DS_TRANSPORT"):
+        transport_of(values)
+    else:
+        legacy_transport_of(values)
+    return values
+
+
+def validate_env_or_legacy(path=None):
+    """Strict validation; a server.env without DS_TRANSPORT falls back to the legacy rules."""
+    try:
+        return validate_env() if path is None else validate_env(path)
+    except TransportNotConfigured:
+        return validate_operational_env(ENV if path is None else path)
+
+
+def _validate_common(values):
+    if any(values.get(key) != value for key, value in EXPECTED.items()):
+        raise ValueError("Configure os três caminhos de dados canônicos")
     for key, minimum in (("DS_SESSION_TTL_SECONDS", 60), ("DS_PASSWORD_ITERATIONS", 210000)):
         if int(values.get(key, "0")) < minimum:
             raise ValueError(f"{key} ausente ou abaixo do mínimo")
@@ -279,12 +347,28 @@ def active():
     return subprocess.run(["systemctl", "is-active", "--quiet", SERVICE], check=False).returncode == 0
 
 
+def configured_public_base():
+    """Public origin from the live server.env, or the historical default."""
+    try:
+        return read_env(ENV).get("DS_PUBLIC_BASE_URL", "").rstrip("/") or DEFAULT_PUBLIC_BASE
+    except (OSError, ValueError):
+        return DEFAULT_PUBLIC_BASE
+
+
 def wait_health(proxy=False):
-    if proxy == "local":
-        url = "http://127.0.0.1/health"
+    from urllib.parse import urlsplit
+    base = configured_public_base() if proxy else DEFAULT_PUBLIC_BASE
+    public = urlsplit(base)
+    headers = {}
+    if proxy == "local" and public.scheme == "http":
+        # Through the local Nginx, independent of corporate DNS.
+        url = "http://127.0.0.1" + (f":{public.port}" if public.port else "") + "/health"
+        headers = {"Host": public.netloc}
+    elif proxy:
+        url = base + "/health"
     else:
-        url = "http://signage.amb.local/health" if proxy else "http://127.0.0.1:8000/health"
-    request = urllib.request.Request(url, headers={"Host": "signage.amb.local"} if proxy == "local" else {})
+        url = "http://127.0.0.1:8000/health"
+    request = urllib.request.Request(url, headers=headers)
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     for _ in range(30):
         try:
@@ -296,6 +380,194 @@ def wait_health(proxy=False):
             pass
         time.sleep(1)
     raise RuntimeError("Health check indisponível")
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+class ProbeClient:
+    """Minimal cookie-aware HTTP client without redirects or proxies.
+
+    ``connect`` ("127.0.0.1:80") sends requests to a local address while keeping
+    the public Host header, like ``wait_health(proxy="local")``.
+    """
+
+    def __init__(self, base, connect=None):
+        import http.cookiejar
+        from urllib.parse import urlsplit
+        self.base = base.rstrip("/")
+        self.public = urlsplit(self.base)
+        self.connect = connect
+        self.jar = http.cookiejar.CookieJar()
+        self.opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect(),
+                                                  urllib.request.HTTPCookieProcessor(self.jar))
+
+    def request(self, path, data=None, headers=None):
+        """Return (status, headers, body); HTTP errors are results, not exceptions."""
+        from urllib.error import HTTPError
+        headers = dict(headers or {})
+        if self.connect:
+            url = f"{self.public.scheme}://{self.connect}{path}"
+            headers["Host"] = self.public.netloc
+        else:
+            url = self.base + path
+        request = urllib.request.Request(url, data=data, headers=headers,
+                                         method="POST" if data is not None else "GET")
+        try:
+            with self.opener.open(request, timeout=10) as response:
+                return response.status, response.headers, response.read(262144)
+        except HTTPError as exc:
+            return exc.code, exc.headers, exc.read(262144)
+
+    def cookie(self, name):
+        return next((c.value for c in self.jar if c.name == name), "")
+
+
+def _cookie_secure(headers, name):
+    for value in headers.get_all("Set-Cookie") or []:
+        if value.split("=", 1)[0].strip() == name:
+            return "secure" in [part.strip().lower() for part in value.split(";")]
+    raise ValueError(f"Cookie {name} ausente")
+
+
+def _multipart(field, filename, payload):
+    boundary = "ds-smoke-" + uuid.uuid4().hex
+    body = (f"--{boundary}\r\nContent-Disposition: form-data; name=\"{field}\"; filename=\"{filename}\"\r\n"
+            "Content-Type: application/octet-stream\r\n\r\n").encode() + payload + f"\r\n--{boundary}--\r\n".encode()
+    return body, "multipart/form-data; boundary=" + boundary
+
+
+def _login(client, username, password):
+    from urllib.parse import urlencode
+    status, headers, _ = client.request("/login")
+    if status != 200:
+        raise RuntimeError(f"GET /login retornou {status}")
+    form = {"username": username, "password": password,
+            "csrf_token": client.cookie("ds_login_csrf"), "next": "/admin"}
+    login_secure = _cookie_secure(headers, "ds_login_csrf")
+    status, headers, body = client.request("/login", urlencode(form).encode(),
+                                           {"Content-Type": "application/x-www-form-urlencoded"})
+    if status == 403 and b"TRANSPORT_TLS" in body:
+        raise RuntimeError("POST /login recusado pela política de transporte (servidor e Nginx divergentes)")
+    return login_secure, status, headers
+
+
+def functional_probe(values, admin_password=None, connect=None, client_factory=ProbeClient):
+    """End-to-end proof through the public URL (Nginx + transport), not just GET /health.
+
+    Side effects are limited to: one failed login attempt, and with the initial
+    administrator password one login/logout pair plus one audited self-test.
+    """
+    policy = transport_of(values)
+    base = policy.public_base_url
+    expected_secure = policy.transport == "https"
+    client = client_factory(base, connect)
+    login_secure, status, headers = _login(client, "ds-smoke-invalid-user", uuid.uuid4().hex)
+    if login_secure != expected_secure:
+        raise RuntimeError("Flag Secure do cookie de login não corresponde ao transporte")
+    if status != 303 or "/login?" not in (headers.get("Location") or ""):
+        raise RuntimeError(f"POST /login com credencial inválida retornou {status}, esperado 303")
+    device = {"Content-Type": "application/json"}
+    probe_tv = "DS-SMOKE-PROBE"
+    status, _, _ = client.request("/api/player/provision",
+                                  json.dumps({"tv_id": probe_tv, "code": "0000-0000"}).encode(), device)
+    if status != 401:
+        raise RuntimeError(f"API de provisionamento retornou {status}, esperado 401 para código inválido")
+    status, _, _ = client.request("/api/tv/heartbeat", json.dumps({"tv_id": probe_tv}).encode(), device)
+    if status != 404:
+        raise RuntimeError(f"Heartbeat de TV inexistente retornou {status}, esperado 404")
+    if not admin_password:
+        return {"transport": policy.transport, "admin_selftest": "not_run"}
+    client = client_factory(base, connect)
+    username = values.get("DS_INITIAL_ADMIN_USER", "admin") or "admin"
+    _, status, headers = _login(client, username, admin_password)
+    if status != 303 or (headers.get("Location") or "").startswith("/login"):
+        raise RuntimeError("Login do administrador inicial falhou")
+    if _cookie_secure(headers, "ds_session") != expected_secure:
+        raise RuntimeError("Flag Secure do cookie de sessão não corresponde ao transporte")
+    status, _, page = client.request("/admin")
+    if status != 200:
+        raise RuntimeError(f"Painel /admin retornou {status}")
+    match = re.search(rb'<meta name="csrf-token" content="([0-9a-f]{64})">', page)
+    if not match:
+        raise RuntimeError("Painel não publicou token CSRF da sessão")
+    csrf = match.group(1).decode()
+    body, content_type = _multipart("probe", "smoke.bin", os.urandom(512))
+    status, _, payload = client.request("/api/selftest", body, {"Content-Type": content_type, "X-CSRF-Token": csrf})
+    if status != 200:
+        raise RuntimeError(f"Autoteste administrativo retornou {status}")
+    result = json.loads(payload)
+    if result.get("status") != "ok" or result.get("cookie_secure") is not expected_secure:
+        raise RuntimeError("Autoteste administrativo reprovado: " + ", ".join(
+            k for k, v in result.get("checks", {}).items() if v not in {"ok", "missing_t3"}))
+    status, _, _ = client.request("/logout", b"", {"X-CSRF-Token": csrf,
+                                  "Content-Type": "application/x-www-form-urlencoded"})
+    if status != 303:
+        raise RuntimeError(f"Logout retornou {status}")
+    return {"transport": policy.transport, "admin_selftest": result}
+
+
+def render_nginx(values):
+    """Render the single Nginx template for the configured transport."""
+    from urllib.parse import urlsplit
+    policy = transport_of(values)
+    if policy.transport != "http":
+        raise ValueError("HTTPS no instalador será entregue na etapa T4; nesta versão só HTTP é gerado")
+    public = urlsplit(policy.public_base_url)
+    if public.port not in (None, 80):
+        raise ValueError("O modo HTTP do instalador publica somente a porta 80")
+    host = public.hostname
+    if not HOSTNAME.fullmatch(host):
+        raise ValueError("Hostname inválido para server_name")
+    template = Path(__file__).resolve().parent / NGINX_TEMPLATE_NAME
+    return template.read_text(encoding="utf-8").replace("@SERVER_NAME@", host)
+
+
+def configure_transport(path, transport, host, replace_example_defaults=False):
+    """Add/confirm DS_TRANSPORT, DS_PUBLIC_BASE_URL and DS_COOKIE_SECURE.
+
+    Other keys are never touched. A different existing value is a conflict,
+    except (with ``replace_example_defaults``) a value still identical to the
+    shipped example, which complete-install uses for a server.env it just created.
+    """
+    if transport not in {"http", "https"}:
+        raise ValueError("--transport deve ser http ou https")
+    if transport == "https":
+        raise ValueError("HTTPS no instalador será entregue na etapa T4; use --transport http nesta versão")
+    if not host or not HOSTNAME.fullmatch(host):
+        raise ValueError("--host deve ser um hostname/IP válido, sem esquema nem porta")
+    desired = {"DS_TRANSPORT": transport, "DS_PUBLIC_BASE_URL": f"{transport}://{host}",
+               "DS_COOKIE_SECURE": "1" if transport == "https" else "0"}
+    current = read_env(path)
+    example = read_env(Path(__file__).resolve().parent / "digital-signage.env.example") if replace_example_defaults else {}
+    replace = {k: v for k, v in desired.items()
+               if k in current and current[k] != v and k in example and current[k] == example[k]}
+    conflicts = [k for k, v in desired.items() if k in current and current[k] != v and k not in replace]
+    if conflicts:
+        raise ValueError("server.env já define valores diferentes para: " + ", ".join(conflicts)
+                         + ". Revise o arquivo; o instalador não sobrescreve configuração existente")
+    missing = {k: v for k, v in desired.items() if k not in current}
+    if missing or replace:
+        original = path.read_text(encoding="utf-8")
+        lines = []
+        for line in original.splitlines():
+            key = line.strip().partition("=")[0]
+            lines.append(f"{key}={replace[key]}" if key in replace and not line.lstrip().startswith("#") else line)
+        content = "".join(line + "\n" for line in lines)
+        content += "".join(f"{k}={v}\n" for k, v in missing.items())
+        temporary = path.with_name(path.name + ".transport-" + uuid.uuid4().hex)
+        fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
+            handle.write(content)
+        try:
+            transport_of(read_env(temporary))
+            os.replace(temporary, path)
+        finally:
+            if temporary.exists():
+                temporary.unlink()
+    return transport_of(read_env(path))
 
 
 @contextmanager
@@ -380,8 +652,19 @@ def preflight(mode):
     for exe in ("ffprobe", "ffmpeg", "sqlite3", "git", "curl"):
         check(exe, lambda e=exe: require(shutil.which(e) is not None))
     check("espaço livre >= 2 GiB", lambda: require(shutil.disk_usage(DATA).free >= 2 * 1024**3))
-    check("DNS", lambda: socket.getaddrinfo("signage.amb.local", 80))
+    def resolve_public_host():
+        from urllib.parse import urlsplit
+        public = urlsplit(transport_of(validate_env()).public_base_url)
+        socket.getaddrinfo(public.hostname, public.port or (443 if public.scheme == "https" else 80))
+    check("DNS do host público", resolve_public_host)
     check("LF scripts", lambda: require(all(b"\r" not in p.read_bytes() for p in (APP / "deploy/linux").glob("*.sh"))))
+    if mode == "online":
+        # The service creates the SQLite schema while starting. Right after
+        # "systemctl enable --now" the file may exist without tables, so wait
+        # until the service is active and /health (which reads users) answers
+        # before the SQLite checks below. Nothing is skipped or relaxed.
+        check("serviço ativo", lambda: require(active()))
+        check("health local", wait_health)
     if (DATA / "digital_signage.db").exists():
         check("integridade SQLite", lambda: integrity(DATA / "digital_signage.db"))
         check("SQLite gravável pelo serviço", lambda: run("runuser", "-u", "digital-signage", "--",
@@ -397,9 +680,13 @@ def preflight(mode):
                 sock.bind(("127.0.0.1", 8000))
         check("porta 8000 livre", free_port)
     else:
-        check("serviço ativo", lambda: require(active()))
-        check("health local", wait_health)
         check("health Nginx", lambda: wait_health(proxy=True))
+        def functional():
+            values = validate_env()
+            result = functional_probe(values, values.get("DS_INITIAL_ADMIN_PASSWORD") or None)
+            print("Prova funcional:", result["transport"], "autoteste admin:",
+                  "executado" if isinstance(result["admin_selftest"], dict) else "não executado (sem senha inicial)")
+        check("prova funcional (login, CSRF, API de Dispositivo, cookies)", functional)
     if shutil.which("nginx"):
         check("Nginx ativo", lambda: run("systemctl", "is-active", "--quiet", "nginx"))
     if failures:
@@ -575,7 +862,7 @@ def restore(source, confirmed):
     if BACKUPS.is_symlink() or source.is_symlink() or source.parent != BACKUPS or source.resolve().parent != BACKUPS.resolve():
         raise ValueError("Importe o backup como filho direto do diretório de backups")
     manifest = verify_snapshot(source)
-    validate_env(source / "server.env")
+    validate_env_or_legacy(source / "server.env")
     print(f"Restaurar banco, mídias, releases e configuração: {manifest['file_count']} arquivos, {manifest['total_bytes']} bytes.")
     if not confirmed:
         raise ValueError("Revise o backup e repita com --confirm-restore")
@@ -789,8 +1076,14 @@ def update(commit, branch, allow_branch_switch=False):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=["install", "preflight", "backup", "restore", "update", "verify"])
+    parser.add_argument("action", choices=["install", "preflight", "backup", "restore", "update", "verify",
+                                           "configure-transport", "render-nginx"])
     parser.add_argument("--mode", choices=["offline", "online"], default="offline")
+    parser.add_argument("--transport", choices=["http", "https"])
+    parser.add_argument("--host")
+    parser.add_argument("--output", type=Path)
+    parser.add_argument("--replace-example-defaults", action="store_true",
+                        help="Somente para server.env recém-criado a partir do exemplo")
     parser.add_argument("--backup", type=Path)
     parser.add_argument("--keep", type=int, default=14)
     parser.add_argument("--confirm-restore", action="store_true")
@@ -818,13 +1111,27 @@ def main():
             install()
         elif args.action == "preflight":
             preflight(args.mode)
+        elif args.action == "configure-transport":
+            if not args.transport or not args.host:
+                parser.error("--transport e --host obrigatórios")
+            policy = configure_transport(ENV, args.transport, args.host, args.replace_example_defaults)
+            print("Transporte configurado:", policy.transport, policy.public_base_url)
+        elif args.action == "render-nginx":
+            if args.output is None or args.output.exists():
+                parser.error("--output obrigatório e não pode existir")
+            content = render_nginx(validate_env())
+            fd = os.open(args.output, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)
+            with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
+                handle.write(content)
+            print("Configuração Nginx gerada:", args.output)
         elif args.action == "restore":
             # Validate the backup's env in restore(); the live env may be lost.
             if args.backup is None:
                 parser.error("--backup obrigatório")
             restore(args.backup, args.confirm_restore)
         else:
-            validate_env()
+            # Backup/update must keep working on installations prior to DS_TRANSPORT.
+            validate_env_or_legacy()
             if ENV.is_symlink() or stat.S_IMODE(ENV.stat().st_mode) != 0o600 or ENV.stat().st_uid != 0:
                 raise ValueError("server.env deve ser root:root 0600 e não ser link")
             if args.action == "backup":

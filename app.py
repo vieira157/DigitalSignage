@@ -21,7 +21,7 @@ import uuid
 from pathlib import Path
 from urllib.parse import urlencode
 from player.web_content import validate_url
-from deploy.lab_transport import server_policy, device_base
+from deploy.lab_transport import transport_policy, device_base
 from stability_monitor import init_schema as stability_init_schema, ingest as stability_ingest, summarize as stability_summarize, window as stability_window
 
 from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
@@ -35,7 +35,28 @@ from fastapi.staticfiles import StaticFiles
 # =========================================================
 
 BASE_DIR = Path(__file__).resolve().parent
-DEPLOYMENT_ENVIRONMENT, LAB_HTTP_ENABLED, PLAYER_SERVER_BASE = server_policy()
+TRANSPORT_POLICY = transport_policy()
+DEPLOYMENT_ENVIRONMENT = TRANSPORT_POLICY.environment
+LAB_HTTP_ENABLED = TRANSPORT_POLICY.lab_http
+PLAYER_SERVER_BASE = TRANSPORT_POLICY.public_base_url
+TRANSPORT_MODE = TRANSPORT_POLICY.transport
+TRANSPORT_EXPLICIT = TRANSPORT_POLICY.explicit
+
+
+def internal_http_enabled() -> bool:
+    """Supported internal-network HTTP mode (DS_TRANSPORT=http), not the lab flag."""
+    return TRANSPORT_EXPLICIT and TRANSPORT_MODE == "http" and not LAB_HTTP_ENABLED
+
+
+def http_transport_allowed() -> bool:
+    return LAB_HTTP_ENABLED or internal_http_enabled()
+
+
+def cookie_secure(request: Request) -> bool:
+    # Explicit transport decides; otherwise keep the previous request/env rule.
+    if TRANSPORT_EXPLICIT:
+        return TRANSPORT_MODE == "https"
+    return request.url.scheme == "https" or os.getenv("DS_COOKIE_SECURE", "0") == "1"
 DEFAULT_DATA_DIR = (
     Path(os.getenv("LOCALAPPDATA", str(Path.home()))) / "DigitalSignage"
     if os.name == "nt" else Path("/var/lib/digital-signage")
@@ -93,7 +114,8 @@ app.mount("/static", StaticFiles(directory=str(BASE_DIR / "static"), check_dir=F
 templates = Jinja2Templates(
     directory=str(BASE_DIR / "templates")
 )
-templates.env.globals.update(lab_environment=DEPLOYMENT_ENVIRONMENT == "lab", lab_http_enabled=LAB_HTTP_ENABLED)
+templates.env.globals.update(lab_environment=DEPLOYMENT_ENVIRONMENT == "lab", lab_http_enabled=LAB_HTTP_ENABLED,
+                              internal_http=internal_http_enabled())
 
 
 @app.middleware("http")
@@ -102,8 +124,8 @@ async def sensitive_transport(request: Request, call_next):
     sensitive = (path.startswith("/releases") or path.startswith("/api/")
                  or path.endswith(("/provision-code", "/device-token"))
                  or request.method not in {"GET", "HEAD", "OPTIONS"})
-    if sensitive and request.url.scheme != "https" and not LAB_HTTP_ENABLED:
-        return JSONResponse({"detail":"TRANSPORT_TLS: HTTPS obrigatório; HTTP somente em LAB explícito"},403)
+    if sensitive and request.url.scheme != "https" and not http_transport_allowed():
+        return JSONResponse({"detail":"TRANSPORT_TLS: HTTPS obrigatório; HTTP somente com DS_TRANSPORT=http ou LAB explícito"},403)
     return await call_next(request)
 APP_TIMEZONE = ZoneInfo("America/Sao_Paulo")
 APP_VERSION = "2.4.0-rc.4"
@@ -132,6 +154,7 @@ def health():
     return JSONResponse(
         {"status": "ok" if ready else "unavailable", "app_version": APP_VERSION,
          "database": database, **directories, "lab_http_enabled": LAB_HTTP_ENABLED,
+         "transport": "http" if http_transport_allowed() else "https",
          "timestamp": datetime.now(APP_TIMEZONE).isoformat()},
         status_code=200 if ready else 503,
         headers={"Cache-Control": "no-store"},
@@ -415,6 +438,7 @@ PROTECTED_PREFIXES = (
     "/player",
 )
 PROTECTED_API_PREFIXES = (
+    "/api/selftest",
     "/api/tvs/status",
     "/api/contents",
     "/api/playlist",
@@ -1497,6 +1521,11 @@ async def security_middleware(request: Request, call_next):
                     )
             except ValueError:
                 return JSONResponse({"detail": "Content-Length inválido."}, status_code=400)
+    if path == "/api/selftest" and request.method == "POST":
+        # Bounded before any body read (including the CSRF form fallback below).
+        raw_length = request.headers.get("Content-Length", "")
+        if not raw_length.isdigit() or int(raw_length) > SELFTEST_MAX_REQUEST_BYTES:
+            return JSONResponse({"detail": "SELFTEST: Content-Length obrigatório e até 64 KiB."}, status_code=413)
     if path == "/login" and request.method == "POST":
         supplied = await form_csrf_token()
         expected = request.cookies.get(LOGIN_CSRF_COOKIE_NAME, "")
@@ -1589,7 +1618,7 @@ def render_login_page(
         login_csrf,
         httponly=True,
         samesite="lax",
-        secure=(request.url.scheme == "https" or os.getenv("DS_COOKIE_SECURE", "0") == "1"),
+        secure=cookie_secure(request),
         max_age=600,
     )
     return response
@@ -1629,7 +1658,7 @@ def login_submit(
         httponly=True,
         samesite="lax",
         max_age=SESSION_TTL_SECONDS,
-        secure=(request.url.scheme == "https" or os.getenv("DS_COOKIE_SECURE", "0") == "1"),
+        secure=cookie_secure(request),
     )
     response.delete_cookie(LOGIN_CSRF_COOKIE_NAME)
     return response
@@ -1644,6 +1673,69 @@ def logout(request: Request):
     response = RedirectResponse("/login?" + urlencode({"error": "Sessão encerrada."}), status_code=303)
     response.delete_cookie(SESSION_COOKIE_NAME)
     return response
+
+
+def _selftest_checks(request: Request, payload: bytes) -> dict:
+    checks = {}
+    try:
+        with closing(get_db()) as conn:
+            audit_event(conn, request, "system.selftest", "system", "transport",
+                        f"Autoteste de instalação; transporte={TRANSPORT_MODE}")
+            conn.commit()
+        checks["database_write"] = "ok"
+    except sqlite3.Error:
+        checks["database_write"] = "failed"
+    for name, directory in (("upload_temp_write", UPLOAD_TEMP_DIR), ("media_write", UPLOAD_DIR)):
+        probe = directory / f".selftest-{uuid.uuid4().hex}"
+        try:
+            with probe.open("xb") as handle:
+                handle.write(payload)
+            checks[name] = "ok" if probe.read_bytes() == payload else "failed"
+        except OSError:
+            checks[name] = "failed"
+        finally:
+            probe.unlink(missing_ok=True)
+    # Release trust is provisioned in T3; report without failing the install.
+    key = Path(os.environ.get("DS_RELEASE_TRUST_KEY", "/etc/digital-signage/player-release-public.pem"))
+    try:
+        checks["release_trust_key"] = "ok" if key.is_absolute() and key.is_file() and key.read_bytes() else "missing_t3"
+    except OSError:
+        checks["release_trust_key"] = "missing_t3"
+    return checks
+
+
+SELFTEST_MAX_REQUEST_BYTES = 64 * 1024
+
+
+@app.post("/api/selftest")
+async def admin_selftest(request: Request):
+    """Installer proof that session, CSRF, multipart and storage work over the configured transport.
+
+    Authorization and size are checked before the body is parsed, so no other
+    profile can make the server spool a multipart body for this route.
+    """
+    require_role(request, "admin")
+    raw_length = request.headers.get("Content-Length", "")
+    if not raw_length.isdigit():
+        raise HTTPException(411, "SELFTEST: Content-Length obrigatório.")
+    if int(raw_length) > SELFTEST_MAX_REQUEST_BYTES:
+        raise HTTPException(413, "SELFTEST: requisição acima de 64 KiB.")
+    form = await request.form(max_files=1, max_fields=1)
+    probe = form.get("probe")
+    if not hasattr(probe, "read"):
+        raise HTTPException(400, "SELFTEST: envie o arquivo no campo probe.")
+    payload = await probe.read(4097)
+    if not 1 <= len(payload) <= 4096:
+        raise HTTPException(400, "SELFTEST: envie um arquivo de 1 a 4096 bytes.")
+    from starlette.concurrency import run_in_threadpool
+    checks = await run_in_threadpool(_selftest_checks, request, payload)
+    required = {k: v for k, v in checks.items() if k != "release_trust_key"}
+    return {
+        "status": "ok" if all(v == "ok" for v in required.values()) else "failed",
+        "transport": "http" if http_transport_allowed() else "https",
+        "cookie_secure": cookie_secure(request),
+        "checks": checks,
+    }
 
 
 # =========================================================
@@ -4955,8 +5047,8 @@ def rotate_device_token(request: Request, tv_id: str):
 @app.post("/players/{tv_id}/provision-code", response_class=HTMLResponse)
 def generate_provision_code(request: Request, tv_id: str):
     require_role(request, "admin")
-    if request.url.scheme != "https" and not LAB_HTTP_ENABLED:
-        raise HTTPException(403, "TRANSPORT_TLS: HTTPS obrigatório; HTTP somente em LAB explícito")
+    if request.url.scheme != "https" and not http_transport_allowed():
+        raise HTTPException(403, "TRANSPORT_TLS: HTTPS obrigatório; HTTP somente com DS_TRANSPORT=http ou LAB explícito")
     tv_id = tv_id.strip().upper()
     code = f"{secrets.randbelow(10000):04d}-{secrets.token_hex(2).upper()}"
     expires_at = time.time() + 3600
@@ -4974,19 +5066,29 @@ def generate_provision_code(request: Request, tv_id: str):
         server_base = PLAYER_SERVER_BASE or device_base(str(request.base_url).rstrip("/"))
     except ValueError:
         server_base = None
+    # A/B installer (bootstrap/install_player.sh): run as root from the
+    # transferred and verified installation kit. Package, signature and public
+    # key are local files; the key fingerprint comes out of band (no TOFU).
+    # Nothing executable is downloaded from the server and the one-time code is
+    # read by the hidden prompt, never placed in argv. Upper-case words are
+    # placeholders the administrator fills in.
     installer_command = None
+    transport_flag = None
     if server_base and server_base.startswith("http:") and LAB_HTTP_ENABLED:
-        installer_command = ('bash ./bootstrap/install_player.sh --server ' + shlex.quote(server_base)
-                             + ' --tv-id ' + shlex.quote(tv_id) + ' --lab-http')
+        transport_flag = " --lab-http"
+    elif server_base and server_base.startswith("http:") and internal_http_enabled():
+        transport_flag = " --http"
     elif server_base and server_base.startswith("https:"):
-        # Download first so the script retains terminal stdin for the hidden prompt.
-        # Quote even panel-derived values; never place the one-time code in argv.
+        transport_flag = ""
+    if transport_flag is not None:
         installer_command = (
-            '( umask 077; installer=$(mktemp) && trap \'rm -f "$installer"\' EXIT && '
-            'curl --proto \'=https\' --tlsv1.2 -fsS --output "$installer" -- '
-            + shlex.quote(server_base + "/bootstrap/install.sh")
-            + ' && bash "$installer" --server ' + shlex.quote(server_base)
-            + ' --tv-id ' + shlex.quote(tv_id) + ' )'
+            "bash ./bootstrap/install_player.sh --server " + shlex.quote(server_base)
+            + " --tv-id " + shlex.quote(tv_id)
+            + " --player-user USUARIO_DO_PLAYER"
+            + " --package PACOTE.zip --signature PACOTE.zip.sig"
+            + " --release-public-key release-public.pem"
+            + " --release-key-fingerprint FINGERPRINT_RECEBIDO_FORA_DE_BANDA"
+            + transport_flag
         )
     return templates.TemplateResponse(request=request, name="provision_code.html", context={
         "app_version": APP_VERSION,
@@ -5002,7 +5104,7 @@ def generate_provision_code(request: Request, tv_id: str):
 def api_player_provision(request: Request, data: dict):
     if data.get("lab_http") is True and not LAB_HTTP_ENABLED:
         raise HTTPException(403, "Modo HTTP de laboratório não autorizado neste servidor.")
-    if request.url.scheme != "https" and not (LAB_HTTP_ENABLED and data.get("lab_http") is True):
+    if request.url.scheme != "https" and not (internal_http_enabled() or (LAB_HTTP_ENABLED and data.get("lab_http") is True)):
         raise HTTPException(403, "HTTP exige habilitação explícita no servidor e no instalador.")
     tv_id = str(data.get("tv_id") or "").strip().upper()
     code = str(data.get("code") or "").strip()

@@ -124,7 +124,7 @@ deploy/linux/digital-signage-backup.service
 deploy/linux/digital-signage-backup.timer
 deploy/linux/digital-signage-retention.service
 deploy/linux/digital-signage-retention.timer
-deploy/linux/nginx-digital-signage.conf.example
+deploy/linux/nginx-digital-signage.conf.template
 deploy/linux/install-server.sh
 deploy/linux/preflight-server.sh
 deploy/linux/backup-server.sh

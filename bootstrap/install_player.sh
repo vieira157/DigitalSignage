@@ -24,6 +24,7 @@ PUBLIC_KEY=""
 KEY_FINGERPRINT=""
 TOKEN_FILE=""
 LAB_HTTP="0"
+INTERNAL_HTTP="0"
 TEST_ROOT=""
 SOURCE_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
@@ -33,7 +34,7 @@ Digital Signage — instalador do Player A/B
 
 Uso (root):
   install_player.sh --server https://servidor --tv-id TV01 --player-user pi \
-      --package player-3.4.0-ab.1.zip --signature player-3.4.0-ab.1.zip.sig \
+      --package player-3.4.0-ab.4.zip --signature player-3.4.0-ab.4.zip.sig \
       --release-public-key release-public.pem --release-key-fingerprint <sha256>
 
 Credencial do dispositivo (uma das opções):
@@ -41,6 +42,8 @@ Credencial do dispositivo (uma das opções):
   --device-token-file F    arquivo root-only com o token já emitido pelo painel
 
 Opções:
+  --http                   HTTP interno: somente quando o servidor declara DS_TRANSPORT=http
+                           (conferido em /health antes do provisionamento)
   --lab-http               provisionamento por HTTP só em servidor LAB habilitado
   --source DIR             checkout do repositório (padrão: diretório pai deste script)
   --test-root DIR          monta o layout sob DIR sem usuário/chown/systemd (somente testes)
@@ -60,6 +63,7 @@ while [[ $# -gt 0 ]]; do
     --release-key-fingerprint) KEY_FINGERPRINT="${2:-}"; shift 2 ;;
     --device-token-file) TOKEN_FILE="${2:-}"; shift 2 ;;
     --lab-http) LAB_HTTP="1"; shift ;;
+    --http) INTERNAL_HTTP="1"; shift ;;
     --source) SOURCE_DIR="${2:-}"; shift 2 ;;
     --test-root) TEST_ROOT="${2:-}"; shift 2 ;;
     --code) die "informe o código no prompt oculto, nunca por argumento" ;;
@@ -76,7 +80,11 @@ fi
 
 [[ "$SERVER" =~ ^https?://[A-Za-z0-9.-]+(:[0-9]{1,5})?/?$ ]] || die "--server deve ser scheme://host[:porta]"
 SERVER="${SERVER%/}"
-[[ "$SERVER" == https://* || "$LAB_HTTP" == "1" ]] || die "HTTP exige --lab-http (somente laboratório)"
+[[ "$LAB_HTTP" == "1" && "$INTERNAL_HTTP" == "1" ]] && die "use --http (HTTP interno) ou --lab-http (laboratório), nunca os dois"
+case "$SERVER" in
+  https://*) [[ "$LAB_HTTP" == "0" && "$INTERNAL_HTTP" == "0" ]] || die "--http/--lab-http exigem servidor http://" ;;
+  http://*) [[ "$LAB_HTTP" == "1" || "$INTERNAL_HTTP" == "1" ]] || die "HTTP exige --http (servidor com DS_TRANSPORT=http) ou --lab-http (somente laboratório)" ;;
+esac
 TV_ID="$(printf '%s' "$TV_ID" | tr '[:lower:]' '[:upper:]')"
 [[ "$TV_ID" =~ ^[A-Z0-9][A-Z0-9_.-]{0,63}$ ]] || die "--tv-id inválido"
 [[ "$PLAYER_USER" =~ ^[a-z_][a-z0-9_-]{0,31}$ && "$PLAYER_USER" != "root" ]] || die "--player-user inválido"
@@ -113,6 +121,24 @@ if [[ -n "$TOKEN_FILE" ]]; then
   [[ -f "$TOKEN_FILE" && ! -L "$TOKEN_FILE" ]] || die "--device-token-file inválido"
   TOKEN="$(tr -d '[:space:]' < "$TOKEN_FILE")"
 else
+  if [[ "$LAB_HTTP" == "1" || "$INTERNAL_HTTP" == "1" ]]; then
+    # The server must declare the same HTTP mode before any code is typed or sent.
+    DS_SERVER="$SERVER" DS_LAB="$LAB_HTTP" python3 -I - <<'PYTRANSPORT' || die "servidor não declara o transporte HTTP solicitado"
+import json, os, urllib.request
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *a, **k):
+        raise SystemExit("redirect recusado")
+with urllib.request.build_opener(NoRedirect()).open(os.environ["DS_SERVER"] + "/health", timeout=30) as response:
+    health = json.loads(response.read(1 << 20))
+if health.get("status") != "ok":
+    raise SystemExit("health indisponível")
+if os.environ["DS_LAB"] == "1":
+    if health.get("lab_http_enabled") is not True:
+        raise SystemExit("servidor não habilitou HTTP de laboratório")
+elif health.get("transport") != "http" or health.get("lab_http_enabled") is True:
+    raise SystemExit("servidor não declara DS_TRANSPORT=http")
+PYTRANSPORT
+  fi
   read -rsp "Código de provisionamento: " CODE </dev/tty; echo
   TOKEN="$(DS_SERVER="$SERVER" DS_TV="$TV_ID" DS_CODE="$CODE" DS_LAB="$LAB_HTTP" python3 -I - <<'PYPROV'
 import json, os, platform, sys, urllib.request
@@ -212,4 +238,4 @@ loginctl enable-linger "$PLAYER_USER"
 systemctl start ds-updater.timer
 echo "[INSTALL] concluído. Chave confiável: $ACTUAL_FP"
 echo "[INSTALL] Linger habilitado: o Player sobe no boot (HTTP sem GUI);"
-echo "          o Chromium exige sessão gráfica do usuário $PLAYER_USER (autologin)."
+echo "          o navegador (Firefox ESR; Chromium como alternativa) exige sessão gráfica do usuário $PLAYER_USER (autologin)."

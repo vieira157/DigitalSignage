@@ -22,8 +22,15 @@ virtual host se ainda não existir, executa preflight e inicia o serviço. Não
 sobrescreve `server.env` ou um virtual host já presente.
 
 ```bash
-(cd /opt/digital-signage/app && sudo bash deploy/linux/complete-install.sh --start-new)
+(cd /opt/digital-signage/app && sudo bash deploy/linux/complete-install.sh --start-new --transport http --host signage.amb.local)
 ```
+
+`--transport http` é o modo interno sem TLS (HTTPS pelo instalador: etapa T4).
+`--host` é o nome DNS (ou IP) usado por navegadores e Players; o instalador grava
+`DS_TRANSPORT`, `DS_PUBLIC_BASE_URL` e `DS_COOKIE_SECURE` de forma coerente e gera o
+Nginx a partir de `deploy/linux/nginx-digital-signage.conf.template`. A conclusão
+só é anunciada após a prova funcional (login com CSRF, autoteste administrativo
+com upload e escrita no banco, API de Dispositivo), não apenas `GET /health`.
 
 Guarde a senha inicial apresentada no terminal. Acesse
 `http://signage.amb.local`, entre como `admin` e altere sua senha na página
@@ -83,7 +90,8 @@ Arquivos operacionais atuais:
 
 - `deploy/linux/digital-signage.env.example`: configuração do servidor.
 - `deploy/linux/digital-signage.service`: serviço principal.
-- `deploy/linux/nginx-digital-signage.conf.example`: proxy HTTP de referência.
+- `deploy/linux/nginx-digital-signage.conf.template`: modelo do proxy HTTP; o
+  instalador gera a configuração Nginx a partir dele (`server_ops.py render-nginx`).
 - `deploy/linux/digital-signage-backup.service` e `.timer`: backup diário.
 - `deploy/linux/digital-signage-retention.service` e `.timer`: retenção diária.
 - `deploy/linux/install-server.sh`: prepara usuário, diretórios, virtualenv e
@@ -121,10 +129,11 @@ Todas as operações destrutivas de servidor usam o lock
    testes rejeitam outros caminhos. Symlinks não são uma solução suportada. Este
    guia usa o layout real. Colocar tudo sob `/opt/digital-signage` requer uma
    alteração própria dos scripts, unidades, sandbox e testes antes da produção.
-2. O transporte suportado hoje é HTTP e `DS_COOKIE_SECURE=0`. Senhas de login e
-   tokens de Player trafegam sem TLS. Para um ambiente corporativo definitivo,
-   planeje certificado da CA interna, porta 443 e revalidação dos scripts para
-   aceitar `DS_COOKIE_SECURE=1`.
+2. O transporte é explícito em `DS_TRANSPORT` (`http` ou `https`). O instalador
+   desta versão configura `http` (`DS_COOKIE_SECURE=0`): senhas de login, cookies
+   e tokens de Player trafegam sem TLS na rede interna; releases continuam
+   protegidas por assinatura RSA e SHA-256. A aplicação já aceita `https`
+   (`DS_COOKIE_SECURE=1`), mas o instalador HTTPS e a migração são etapas futuras.
 3. `player/services/player.env.example` ainda exemplifica acesso direto à porta
    8000. Em produção, use `http://signage.amb.local`, sem `:8000`.
 4. `player/manifest.json` declara `3.2.1-stable`, enquanto
@@ -330,6 +339,8 @@ DS_UPLOAD_TEMP_DIR=/var/lib/digital-signage/upload-tmp
 DS_INITIAL_CREDENTIALS_FILE=/var/lib/digital-signage/first_admin_credentials.txt
 DS_SESSION_TTL_SECONDS=43200
 DS_PASSWORD_ITERATIONS=210000
+DS_TRANSPORT=http
+DS_PUBLIC_BASE_URL=http://signage.amb.local
 DS_COOKIE_SECURE=0
 DS_REQUIRE_DEVICE_TOKEN=1
 DS_ALLOW_LEGACY_PUBLIC_MEDIA=0

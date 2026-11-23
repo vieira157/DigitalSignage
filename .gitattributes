@@ -17,6 +17,7 @@
 *.yaml text eol=lf
 *.yml text eol=lf
 *.example text eol=lf
+*.template text eol=lf
 
 # Scripts exclusivos do Windows
 *.bat text eol=crlf

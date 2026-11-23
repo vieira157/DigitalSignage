@@ -19,7 +19,29 @@ info() { printf '%s\n' "$*"; }
 
 case "${1:-}" in
   --start-new)
-    [[ $# -eq 1 ]] || fail 'Uso: complete-install.sh --start-new'
+    shift
+    TRANSPORT=""
+    PUBLIC_HOST=""
+    while [[ $# -gt 0 ]]; do
+      case "$1" in
+        --transport) TRANSPORT="${2:-}"; shift 2 || fail 'Informe o valor de --transport' ;;
+        --host) PUBLIC_HOST="${2:-}"; shift 2 || fail 'Informe o valor de --host' ;;
+        *) fail 'Uso: complete-install.sh --start-new --transport http --host NOME.DO.SERVIDOR' ;;
+      esac
+    done
+    if [[ -z "$TRANSPORT" ]]; then
+      [[ -t 0 ]] || fail 'Informe --transport http (HTTPS pelo instalador: etapa T4).'
+      read -r -p 'Transporte (http/https): ' TRANSPORT
+    fi
+    if [[ -z "$PUBLIC_HOST" ]]; then
+      [[ -t 0 ]] || fail 'Informe --host com o nome DNS (ou IP) usado por navegadores e Players.'
+      read -r -p 'Nome DNS/IP do servidor para navegadores e Players: ' PUBLIC_HOST
+    fi
+    case "$TRANSPORT" in
+      http) ;;
+      https) fail 'HTTPS pelo instalador será entregue na etapa T4. Nesta versão use --transport http.' ;;
+      *) fail '--transport deve ser http ou https.' ;;
+    esac
     [[ ! -L "$DATA/digital_signage.db" ]] || fail 'Caminho do SQLite é um link simbólico.'
     [[ ! -e "$DATA/digital_signage.db" ]] || fail 'Banco já existe. Use o procedimento de migração/restore; --start-new criaria uma instalação nova.'
     command -v nginx >/dev/null || fail 'Nginx não instalado. Instale os pacotes Ubuntu descritos no runbook.'
@@ -40,12 +62,18 @@ case "${1:-}" in
     fi
 
     install -d -o root -g root -m 0700 /etc/digital-signage
+    TRANSPORT_ARGS=(--transport "$TRANSPORT" --host "$PUBLIC_HOST")
     if [[ ! -e "$ENV_FILE" ]]; then
       install -o root -g root -m 0600 deploy/linux/digital-signage.env.example "$ENV_FILE"
       info 'Configuração criada a partir do exemplo do projeto.'
+      # Only a file created now may have its example transport defaults replaced.
+      TRANSPORT_ARGS+=(--replace-example-defaults)
     fi
     chown root:root "$ENV_FILE"
     chmod 0600 "$ENV_FILE"
+    # Single source for transport keys; refuses to overwrite different existing values.
+    python3 deploy/linux/server_ops.py configure-transport "${TRANSPORT_ARGS[@]}" \
+      || fail 'Não foi possível configurar o transporte em server.env.'
 
     # Repair the accidental recursive chown from an interrupted installation.
     [[ -d "$BACKUPS" ]] || fail "Diretório de backup ausente: $BACKUPS"
@@ -65,14 +93,24 @@ case "${1:-}" in
     PYTHONPATH=deploy/linux python3 -c 'import server_ops; server_ops.validate_env()' \
       || fail 'server.env inválido; revise a mensagem acima sem substituir o arquivo existente.'
 
+    # Render the site for the configured transport/host from the single template.
+    RENDERED_SITE="$(mktemp -u /tmp/digital-signage-nginx.XXXXXX)"
+    python3 deploy/linux/server_ops.py render-nginx --output "$RENDERED_SITE" \
+      || fail 'Não foi possível gerar a configuração do Nginx.'
+    HOST_PATTERN="$(printf '%s' "$PUBLIC_HOST" | sed 's/[.]/\\./g')"
     # Preserve any infrastructure-managed virtual host already serving this DNS.
-    if ! nginx -T 2>/dev/null | grep -E '^[[:space:]]*server_name[[:space:]]+signage\.amb\.local([[:space:];]|$)' >/dev/null; then
-      if [[ ! -e "$SITE" ]]; then
-        install -o root -g root -m 0644 deploy/linux/nginx-digital-signage.conf.example "$SITE"
-      fi
-      if [[ ! -e "$ENABLED_SITE" ]]; then
-        ln -s "$SITE" "$ENABLED_SITE"
-      fi
+    if [[ -e "$SITE" ]]; then
+      # Equivalent directives (comments/blank lines ignored) are accepted as-is.
+      diff -q <(grep -Ev '^[[:space:]]*(#|$)' "$RENDERED_SITE") <(grep -Ev '^[[:space:]]*(#|$)' "$SITE") >/dev/null \
+        || { rm -f "$RENDERED_SITE"; fail "$SITE já existe e difere da configuração gerada; revise-o manualmente (não sobrescrito)."; }
+    elif ! nginx -T 2>/dev/null | grep -E "^[[:space:]]*server_name[[:space:]]+${HOST_PATTERN}([[:space:];]|$)" >/dev/null; then
+      install -o root -g root -m 0644 "$RENDERED_SITE" "$SITE"
+    else
+      info "Vhost existente para $PUBLIC_HOST preservado; confira X-Forwarded-Proto e client_max_body_size."
+    fi
+    rm -f "$RENDERED_SITE"
+    if [[ -e "$SITE" && ! -e "$ENABLED_SITE" ]]; then
+      ln -s "$SITE" "$ENABLED_SITE"
     fi
     nginx -t
     systemctl enable --now nginx
@@ -83,7 +121,8 @@ case "${1:-}" in
     systemctl daemon-reload
     systemctl enable --now digital-signage.service
     ./deploy/linux/preflight-server.sh --mode online
-    info 'Servidor iniciado. Faça o primeiro login e altere a senha do admin em Usuários.'
+    info "Servidor iniciado e validado por prova funcional ($TRANSPORT). Painel: $TRANSPORT://$PUBLIC_HOST/login"
+    info 'Faça o primeiro login e altere a senha do admin em Usuários.'
     info 'Depois execute: (cd /opt/digital-signage/app && sudo bash deploy/linux/complete-install.sh --finish)'
     ;;
 
@@ -127,5 +166,5 @@ PY
     info 'Credencial inicial removida, backup inicial criado e timers habilitados.'
     ;;
 
-  *) fail 'Uso: complete-install.sh --start-new | --finish' ;;
+  *) fail 'Uso: complete-install.sh --start-new --transport http --host NOME.DO.SERVIDOR | --finish' ;;
 esac

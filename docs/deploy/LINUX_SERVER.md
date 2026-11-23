@@ -14,8 +14,27 @@ Para uma instalação **sem banco anterior**, depois de instalar os pacotes Ubun
 e colocar o checkout aprovado em `/opt/digital-signage/app`, execute:
 
 ```bash
-(cd /opt/digital-signage/app && sudo bash deploy/linux/complete-install.sh --start-new)
+(cd /opt/digital-signage/app && sudo bash deploy/linux/complete-install.sh --start-new --transport http --host signage.amb.local)
 ```
+
+`--host` define `DS_PUBLIC_BASE_URL` (endereço de navegadores e Players) e o
+`server_name` do Nginx.
+
+Servidor já instalado com `server.env` anterior (sem `DS_TRANSPORT`): backup,
+restore e `update-server.sh` continuam aceitando esse arquivo pelas regras antigas;
+o preflight é que passa a reprovar "transporte não configurado". Depois de atualizar
+para esta versão (o subcomando abaixo não existe nas versões anteriores):
+
+```bash
+cd /opt/digital-signage/app && sudo python3 deploy/linux/server_ops.py configure-transport --transport http --host signage.amb.local
+```
+
+```bash
+sudo systemctl restart digital-signage.service && sudo ./deploy/linux/preflight-server.sh --mode online
+```
+
+O comando acrescenta só as chaves ausentes e recusa valores divergentes. Até lá a
+aplicação mantém o comportamento anterior (HTTPS exigido para POST e API).
 
 O script aproveita `install-server.sh`, cria `server.env` somente se não existir,
 gera uma senha inicial sem colocá-la no histórico do shell, corrige a propriedade
@@ -188,10 +207,12 @@ workers 1, `--proxy-headers --forwarded-allow-ips=127.0.0.1`, restart on-failure
 sem reload, journal, SIGTERM e TimeoutStopSec 60. Após cinco falhas em 120 segundos,
 investigar logs; depois da correção, usar `systemctl reset-failed digital-signage`.
 
-Comparar `nginx-digital-signage.conf.example` com o virtual host efetivo usando
-`nginx -T` em sessão administrativa protegida; não publicar o dump de outros hosts.
+Comparar a configuração gerada a partir de `nginx-digital-signage.conf.template`
+(`sudo python3 deploy/linux/server_ops.py render-nginx --output ARQUIVO_NOVO`) com o
+virtual host efetivo usando `nginx -T` em sessão administrativa protegida; não
+publicar o dump de outros hosts.
 Validar com `nginx -t` antes de qualquer alteração pela infraestrutura.
-Não copiar o exemplo automaticamente sobre a configuração real.
+Não copiar o arquivo gerado automaticamente sobre a configuração real.
 
 Host preservado; X-Real-IP e X-Forwarded-For usam endereço do cliente do Nginx.
 Como há um único proxy, o exemplo substitui a cadeia enviada pelo cliente,

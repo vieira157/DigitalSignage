@@ -26,11 +26,13 @@ def test_https_panel_command_uses_interactive_code_and_verified_download(ds,monk
     monkeypatch.setattr(ds,"PLAYER_SERVER_BASE","https://lab.invalid")
     response, code = provision_page(TestClient(ds.app, base_url="https://lab.invalid"), ds)
     command = html.unescape(re.search(r'id="installCommand">([^<]+)</div>', response.text).group(1))
-    assert "https://lab.invalid/bootstrap/install.sh" in command
+    # A/B kit installer: local script, local signed package/key, fingerprint out of band.
+    assert command.startswith("bash ./bootstrap/install_player.sh ")
     assert "--server https://lab.invalid" in command and "--tv-id TV-A" in command
-    assert code not in command and "--code" not in command
-    assert "--proto '=https'" in command and "--insecure" not in command and " -k" not in command
-    assert "| bash" not in command and 'bash "$installer"' in command
+    assert "--release-key-fingerprint FINGERPRINT_RECEBIDO_FORA_DE_BANDA" in command
+    assert "--package PACOTE.zip --signature PACOTE.zip.sig" in command
+    assert code not in command and "--code" not in command and "--http" not in command and "--lab-http" not in command
+    assert "curl" not in command and "| bash" not in command and "--insecure" not in command and " -k" not in command
 
 
 def queued_update(ds, tv="TV-A", status="pending"):
