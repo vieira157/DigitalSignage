@@ -31,10 +31,13 @@ from __future__ import annotations
 
 import argparse
 import ast
+import gzip
 import hashlib
+import io
 import json
 import subprocess
 import sys
+import tarfile
 import time
 from pathlib import Path
 
@@ -61,7 +64,107 @@ def sha256(path: Path) -> str:
 
 
 def committed(commit: str, path: str) -> bytes:
-    return subprocess.run(["git", "-C", str(ROOT), "show", f"{commit}:{path}"], check=True, capture_output=True).stdout
+    # cat-file returns the raw blob: no textconv, filters or eol conversion.
+    return subprocess.run(["git", "-C", str(ROOT), "cat-file", "blob", f"{commit}:{path}"],
+                          check=True, capture_output=True).stdout
+
+
+TREE_MODES = {"100644": 0o644, "100755": 0o755}
+
+
+def commit_entries(commit: str) -> list[tuple[str, str, str]]:
+    """(mode, blob oid, path) of every file of the commit, from the object database."""
+    out = subprocess.run(["git", "-C", str(ROOT), "ls-tree", "-r", "-z", "--full-tree", commit],
+                         check=True, capture_output=True).stdout
+    entries = []
+    for record in filter(None, out.split(b"\0")):
+        meta, path = record.split(b"\t", 1)
+        mode, kind, oid = meta.decode().split()
+        if kind != "blob" or mode not in TREE_MODES and mode != "120000":
+            raise KitError(f"entrada não suportada no commit: {mode} {kind} {path.decode(errors='replace')}")
+        entries.append((mode, oid, path.decode("utf-8")))
+    return entries
+
+
+def git_blob_oid(data: bytes) -> str:
+    return hashlib.sha1(b"blob %d\0" % len(data) + data).hexdigest()
+
+
+def write_source_tree(commit: str, target: Path, prefix: str) -> int:
+    """Plain .tar.gz of the commit made from the RAW blobs.
+
+    `git archive` applies checkout conversions (core.autocrlf, core.eol, the
+    text/eol attributes, info/attributes): on Windows with core.autocrlf=true
+    it turned LF files not covered by an explicit eol=lf rule (e.g. the
+    systemd unit ds-player-restart.path) into CRLF. Reading the blobs with
+    `git cat-file` returns exactly the committed bytes whatever the Git
+    configuration, attributes or OS, so text keeps LF and binaries are never
+    touched. Modes (0644/0755) and symlinks come from the tree; owner is
+    root:root and mtime is the commit time, so the archive is reproducible.
+    """
+    entries = commit_entries(commit)
+    mtime = int(git("show", "-s", "--format=%ct", commit))
+    batch = subprocess.run(["git", "-C", str(ROOT), "cat-file", "--batch"],
+                           input="".join(oid + "\n" for _, oid, _ in entries).encode(),
+                           check=True, capture_output=True).stdout
+    blobs, offset = {}, 0
+    for _, oid, _ in entries:
+        end = batch.index(b"\n", offset)
+        got_oid, kind, size = batch[offset:end].decode().split()
+        data = batch[end + 1:end + 1 + int(size)]
+        offset = end + 1 + int(size) + 1
+        if got_oid != oid or kind != "blob" or git_blob_oid(data) != oid:
+            raise KitError(f"blob inconsistente: {oid}")
+        blobs[oid] = data
+    directories = sorted({"/".join(p.split("/")[:i]) for _, _, p in entries for i in range(1, p.count("/") + 1)})
+
+    def info(name: str, kind: bytes, mode: int, size: int = 0) -> tarfile.TarInfo:
+        item = tarfile.TarInfo(prefix + name)
+        item.type, item.mode, item.size, item.mtime = kind, mode, size, mtime
+        item.uid = item.gid = 0
+        item.uname = item.gname = "root"
+        return item
+
+    with target.open("wb") as raw, gzip.GzipFile(filename="", mode="wb", fileobj=raw, mtime=mtime) as zipped, \
+            tarfile.open(fileobj=zipped, mode="w", format=tarfile.PAX_FORMAT) as archive:
+        archive.addfile(info("", tarfile.DIRTYPE, 0o755))
+        for name in directories:
+            archive.addfile(info(name + "/", tarfile.DIRTYPE, 0o755))
+        for mode, oid, path in sorted(entries, key=lambda e: e[2]):
+            data = blobs[oid]
+            if mode == "120000":
+                link = info(path, tarfile.SYMTYPE, 0o777)
+                link.linkname = data.decode("utf-8")
+                archive.addfile(link)
+            else:
+                archive.addfile(info(path, tarfile.REGTYPE, TREE_MODES[mode], len(data)), io.BytesIO(data))
+    verify_source_tree(target, prefix, entries)
+    return len(entries)
+
+
+def verify_source_tree(target: Path, prefix: str, entries) -> None:
+    """Every file of the archive must be byte-identical to its commit blob."""
+    expected = {path: (mode, oid) for mode, oid, path in entries}
+    seen = set()
+    with tarfile.open(target) as archive:
+        for member in archive.getmembers():
+            # tarfile drops the trailing slash of directory names ("p/" -> "p").
+            if not (member.name + "/").startswith(prefix) or ".." in member.name.split("/"):
+                raise KitError(f"membro fora do prefixo: {member.name}")
+            if member.isdir():
+                continue
+            name = member.name[len(prefix):]
+            mode, oid = expected.get(name, (None, None))
+            if member.issym():
+                ok = mode == "120000" and git_blob_oid(member.linkname.encode("utf-8")) == oid
+            else:
+                ok = (member.isfile() and mode in TREE_MODES and member.mode == TREE_MODES[mode]
+                      and git_blob_oid(archive.extractfile(member).read()) == oid)
+            if not ok:
+                raise KitError(f"arquivo do código diverge do commit: {name}")
+            seen.add(name)
+    if seen != set(expected):
+        raise KitError("o arquivo do código não contém exatamente os arquivos do commit")
 
 
 def literal(source: bytes, name: str):
@@ -108,10 +211,10 @@ def build(output: Path, *, candidate: bool, signature: Path | None, public_key: 
     subprocess.run(["git", "-C", str(ROOT), "bundle", "create", str(source.resolve()), branch],
                    check=True, capture_output=True)
     subprocess.run(["git", "-C", str(ROOT), "bundle", "verify", str(source.resolve())], check=True, capture_output=True)
-    # Same commit as a plain tree for Player machines without git.
+    # Same commit as a plain tree for Player machines without git, from the raw
+    # blobs (never `git archive`: it applies core.autocrlf/eol conversions).
     tree = output / f"digital-signage-{server}-{short}.tar.gz"
-    subprocess.run(["git", "-C", str(ROOT), "archive", "--format=tar.gz", f"--prefix=digital-signage-{server}/",
-                    "-o", str(tree.resolve()), commit], check=True)
+    write_source_tree(commit, tree, f"digital-signage-{server}/")
 
     package = output / "pacotes" / f"digital-signage-player-{player}.zip"
     with_tree = output / ".release-src"

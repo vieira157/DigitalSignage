@@ -40,6 +40,11 @@ def repo(tmp_path):
     ident = ["-c", "user.name=kit-test", "-c", "user.email=kit-test@invalid", "-c", "core.autocrlf=false"]
     run(GIT, "init", "-q", "-b", "kit-test", target)
     run(GIT, *ident, "-C", target, "add", "-A")
+    # Copies made on Windows lose the executable bit: keep the repository's modes.
+    executables = [line.split("\t", 1)[1] for line in run(GIT, "-C", ROOT, "ls-files", "-s").stdout.splitlines()
+                   if line.startswith("100755 ")]
+    if executables:
+        run(GIT, "-C", target, "update-index", "--chmod=+x", "--", *executables)
     run(GIT, *ident, "-C", target, "commit", "-qm", "kit test")
     return target
 
@@ -110,3 +115,151 @@ def test_kit_refusals(repo, tmp_path, rsa_test_key):
     (repo / "README.md").write_text("alterado\n", encoding="utf-8")
     dirty = build(repo, tmp_path / "e")
     assert dirty.returncode == 1 and "faça o commit" in dirty.stderr
+
+
+# --- Line endings (regression: git archive + core.autocrlf=true on Windows) ---
+
+LINUX_TEXT = (".sh", ".service", ".timer", ".path", ".py", ".example", ".template", ".conf",
+              ".html", ".js", ".json", ".md", ".txt", ".toml", ".ini")
+LINUX_FILES = {  # path -> required tar mode
+    "player/ab/systemd/user/ds-player-restart.path": 0o644,
+    "player/ab/systemd/user/ds-player-restart.service": 0o644,
+    "player/ab/systemd/user/ds-player.service": 0o644,
+    "player/ab/systemd/system/ds-updater.service": 0o644,
+    "player/ab/systemd/system/ds-updater.timer": 0o644,
+    "player/ab/systemd/system/ds-updater-boot.service": 0o644,
+    "bootstrap/install_player.sh": 0o755,
+    "deploy/linux/complete-install.sh": 0o755,
+    "deploy/linux/update-server.sh": 0o755,
+    "deploy/linux/backup-server.sh": 0o755,
+    "deploy/linux/restore-server.sh": 0o755,
+    "deploy/linux/preflight-server.sh": 0o755,
+    "deploy/linux/digital-signage.env.example": 0o644,
+    "deploy/linux/nginx-digital-signage.conf.template": 0o644,
+    "player/ds_updater.py": 0o644,
+}
+
+
+def run_bytes(*args):
+    return subprocess.run(list(map(str, args)), check=True, capture_output=True).stdout
+
+
+def blob(repo, path):
+    return run_bytes(GIT, "-C", repo, "cat-file", "blob", f"HEAD:{path}")
+
+
+def hostile_line_endings(repo):
+    """Windows-like conversion settings, local to the throw-away repository
+    (never the machine's own Git configuration): autocrlf, eol and an
+    info/attributes rule that converts every text file to CRLF on export."""
+    run(GIT, "-C", repo, "config", "core.autocrlf", "true")
+    run(GIT, "-C", repo, "config", "core.eol", "crlf")
+    info = Path(run(GIT, "-C", repo, "rev-parse", "--git-path", "info/attributes").stdout.strip())
+    info = info if info.is_absolute() else repo / info
+    info.parent.mkdir(parents=True, exist_ok=True)
+    info.write_text("* text eol=crlf\n*.png binary\n", encoding="utf-8")
+
+
+def test_kit_keeps_linux_line_endings_under_autocrlf(repo, tmp_path):
+    import tarfile
+    hostile_line_endings(repo)
+    # The scenario reproduces the original defect: this exact configuration
+    # makes `git archive` (the former implementation) emit CRLF for the unit.
+    archived = run_bytes(GIT, "-C", repo, "archive", "--format=tar", "HEAD",
+                         "player/ab/systemd/user/ds-player-restart.path")
+    assert b"\r\n" in archived, "cenário não reproduz a conversão CRLF do git archive"
+
+    result = build(repo, tmp_path / "k")
+    assert result.returncode == 0, result.stderr
+    kit_dir = tmp_path / "k"
+    kit = json.loads((kit_dir / "KIT.json").read_bytes())
+    tree = {}
+    for line in run_bytes(GIT, "-C", repo, "ls-tree", "-r", "-z", "HEAD").split(b"\0"):
+        if line:
+            meta, path = line.split(b"\t", 1)
+            tree[path.decode()] = meta.split()[0].decode()
+    prefix = "digital-signage-2.5.0-rc.1/"
+    files = {}
+    with tarfile.open(kit_dir / kit["source_tree"]) as archive:
+        for member in archive.getmembers():
+            assert (member.name + "/").startswith(prefix) and ".." not in member.name.split("/")
+            assert member.uid == member.gid == 0
+            if member.isfile():
+                files[member.name[len(prefix):]] = (member.mode, archive.extractfile(member).read())
+    # Exactly the files of the commit, byte for byte, with the commit's modes.
+    assert set(files) == set(tree)
+    for path, (mode, data) in files.items():
+        assert data == blob(repo, path), path
+        assert mode == (0o755 if tree[path] == "100755" else 0o644), path
+    # Linux text files: LF only, no NUL.
+    linux = [p for p in files if p.endswith(LINUX_TEXT) or p.split("/")[-1] in {".gitignore", ".gitattributes"}]
+    assert len(linux) > 100
+    for path in linux:
+        assert b"\r" not in files[path][1] and b"\0" not in files[path][1], path
+    for path, mode in LINUX_FILES.items():
+        got_mode, data = files[path]
+        assert got_mode == mode and data and b"\r" not in data, path
+        if path.endswith(".sh"):
+            assert data.startswith(b"#!"), path
+    unit = files["player/ab/systemd/user/ds-player-restart.path"][1]
+    assert b"\n[Path]\nPathChanged=/opt/ds-player/current\nUnit=ds-player-restart.service\n" in unit
+    # Binary content untouched (a PNG legitimately contains CR LF bytes).
+    png = files["static/images/arvedi-logo.png"][1]
+    assert png.startswith(b"\x89PNG\r\n\x1a\n") and png == blob(repo, "static/images/arvedi-logo.png")
+    # Kit text and guide are the committed bytes; checksums cover everything.
+    assert (kit_dir / "LEIA-ME.md").read_bytes() == blob(repo, "docs/deploy/INSTALACAO_DO_ZERO.md")
+    for name in ("SHA256SUMS", "KIT.json", "pacotes/digital-signage-player-3.4.0-ab.4.zip.sha256"):
+        assert b"\r" not in (kit_dir / name).read_bytes(), name
+    for line in (kit_dir / "SHA256SUMS").read_text(encoding="utf-8").splitlines():
+        digest, name = line.split("  ", 1)
+        assert hashlib.sha256((kit_dir / name).read_bytes()).hexdigest() == digest, name
+    assert kit["commit"] == run(GIT, "-C", repo, "rev-parse", "HEAD").stdout.strip() and kit["dirty"] is False
+    assert (kit["player_version"], kit["player_capabilities"], kit["signed"]) == ("3.4.0-ab.4", ["web_direct"], False)
+    # Player package: verified extraction, committed runtime bytes, metadata.
+    from player.ab import package as abpkg
+    package = kit_dir / kit["package"]["file"]
+    assert hashlib.sha256(package.read_bytes()).hexdigest() == kit["package"]["sha256"]
+    manifest = abpkg.safe_extract(package, tmp_path / "x", "3.4.0-ab.4")
+    assert manifest["capabilities"] == ["web_direct"] and manifest["package_format"] == "ab-1"
+    assert set(manifest["target"]["architectures"]) == {"aarch64", "armv7l", "x86_64"}
+    for name in ("local_player.py", "player_local.html"):
+        data = (tmp_path / "x" / name).read_bytes()
+        assert data == blob(repo, f"player/ab/release/{name}") and b"\r" not in data, name
+    # Bundle: clone at the exact commit with the identical tree.
+    clone = tmp_path / "clone"
+    run(GIT, "clone", "-q", "-b", "kit-test", kit_dir / kit["source_bundle"], clone)
+    assert run(GIT, "-C", clone, "rev-parse", "HEAD").stdout == run(GIT, "-C", repo, "rev-parse", "HEAD").stdout
+    assert run(GIT, "-C", clone, "rev-parse", "HEAD^{tree}").stdout == run(GIT, "-C", repo, "rev-parse", "HEAD^{tree}").stdout
+    # Reproducible: a second build of the same commit gives identical artifacts.
+    again = build(repo, tmp_path / "k2")
+    assert again.returncode == 0, again.stderr
+    for name in (kit["source_tree"], kit["package"]["file"]):
+        assert (tmp_path / "k2" / name).read_bytes() == (kit_dir / name).read_bytes(), name
+    # Existing output directory is still refused (never overwritten).
+    refused = build(repo, tmp_path / "k")
+    assert refused.returncode == 1 and "nunca sobrescreve" in refused.stderr
+
+
+def test_source_tree_verification_detects_converted_file(repo, tmp_path):
+    """The builder's own check rejects an archive whose file differs from its blob."""
+    import importlib.util
+    import io
+    import tarfile
+    spec = importlib.util.spec_from_file_location("kitbuilder", repo / "scripts/build_ab_kit.py")
+    builder = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(builder)
+    builder.ROOT = repo
+    commit = run(GIT, "-C", repo, "rev-parse", "HEAD").stdout.strip()
+    entries = builder.commit_entries(commit)
+    target = tmp_path / "src.tar.gz"
+    assert builder.write_source_tree(commit, target, "p/") == len(entries)
+    bad = tmp_path / "bad.tar.gz"
+    with tarfile.open(target) as src, tarfile.open(bad, "w:gz") as dst:
+        for member in src.getmembers():
+            data = src.extractfile(member).read() if member.isfile() else None
+            if member.name == "p/player/ab/systemd/user/ds-player-restart.path":
+                data = data.replace(b"\n", b"\r\n")
+                member.size = len(data)
+            dst.addfile(member, io.BytesIO(data) if data is not None else None)
+    with pytest.raises(builder.KitError, match="diverge do commit"):
+        builder.verify_source_tree(bad, "p/", entries)
