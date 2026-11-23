@@ -1,6 +1,6 @@
 # Roteiro único — homologação rc.4 no Debian 12
 
-**PENDENTE DE HOMOLOGAÇÃO REAL.** Execute somente em VM descartável limpa, com Debian 12 x86_64 e desktop, usuário `arvedi`, rede isolada. Endereço previsto: `172.29.223.202`. Não executar em produção, Raspberry ou DigitalSignage-LAB. Não reaproveitar diretórios/banco/chave/Player da rc.3. Se já houver instalação, chave ou porta ocupada, **pare e prepare outra VM/snapshot limpo**, sem apagar nem sobrescrever o ambiente existente. Este documento não autoriza o agente a executar comandos remotos.
+**PENDENTE DE HOMOLOGAÇÃO REAL.** Execute somente em VM descartável limpa, com Debian 12 x86_64 e desktop, usuário `arvedi`, rede isolada. Endereço previsto: `192.0.2.30`. Não executar em produção, Raspberry ou DigitalSignage-LAB. Não reaproveitar diretórios/banco/chave/Player da rc.3. Se já houver instalação, chave ou porta ocupada, **pare e prepare outra VM/snapshot limpo**, sem apagar nem sobrescrever o ambiente existente. Este documento não autoriza o agente a executar comandos remotos.
 
 ## 1. Windows — transferir a entrega íntegra
 
@@ -8,7 +8,7 @@ No PowerShell, confira o SHA-256 publicado em `dist\digital-signage-lab-3.3.0-rc
 
 ```powershell
 Get-FileHash C:\DigitalSignage\dist\digital-signage-lab-3.3.0-rc.4-20261106.zip -Algorithm SHA256
-scp C:\DigitalSignage\dist\digital-signage-lab-3.3.0-rc.4-20261106.zip C:\DigitalSignage\dist\digital-signage-lab-3.3.0-rc.4-20261106.zip.sha256 C:\DigitalSignage\dist\digital-signage-lab-3.3.0-rc.4-20261106.zip.sig C:\DigitalSignage\dist\lab-artifacts-3.3.0-rc.4\LAB-ONLY-public.pem arvedi@172.29.223.202:~/
+scp C:\DigitalSignage\dist\digital-signage-lab-3.3.0-rc.4-20261106.zip C:\DigitalSignage\dist\digital-signage-lab-3.3.0-rc.4-20261106.zip.sha256 C:\DigitalSignage\dist\digital-signage-lab-3.3.0-rc.4-20261106.zip.sig C:\DigitalSignage\dist\lab-artifacts-3.3.0-rc.4\LAB-ONLY-public.pem arvedi@192.0.2.30:~/
 ```
 
 Compare também o fingerprint da chave com `lab-artifacts-3.3.0-rc.4/package-validation.json`, obtido no Windows por canal confiável. Não buscar chave/instalador via HTTP.
@@ -64,7 +64,7 @@ Depois inicie (e mantenha o terminal aberto):
 cd "$HOME/signage-http-rc4" &&
 env -i HOME="$HOME/signage-data-http-rc4" PATH="$PATH" \
   DS_ENVIRONMENT=lab DS_LAB_ALLOW_HTTP=1 \
-  DS_PLAYER_SERVER_BASE=http://172.29.223.202:18082 \
+  DS_PLAYER_SERVER_BASE=http://192.0.2.30:18082 \
   DS_RELEASE_TRUST_KEY=/etc/digital-signage/player-release-public.pem \
   DS_REQUIRE_DEVICE_TOKEN=1 \
   DS_DB_FILE="$HOME/signage-data-http-rc4/db.sqlite" \
@@ -72,11 +72,11 @@ env -i HOME="$HOME/signage-data-http-rc4" PATH="$PATH" \
   DS_RELEASE_DIR="$HOME/signage-data-http-rc4/releases" \
   DS_UPLOAD_TEMP_DIR="$HOME/signage-data-http-rc4/upload-tmp" \
   DS_INITIAL_CREDENTIALS_FILE="$HOME/signage-data-http-rc4/initial-credentials.txt" \
-  DS_WEB_ALLOWED_ORIGINS=http://10.4.250.83:82 \
-  "$HOME/signage-http-rc4/.server-lab-venv/bin/python" -m uvicorn app:app --host 172.29.223.202 --port 18082
+  DS_WEB_ALLOWED_ORIGINS=http://192.0.2.10:8000 \
+  "$HOME/signage-http-rc4/.server-lab-venv/bin/python" -m uvicorn app:app --host 192.0.2.30 --port 18082
 ```
 
-Abra `http://172.29.223.202:18082`. Leia a credencial inicial apenas no arquivo privado local, entre e troque a senha. Confirme servidor **2.4.0-rc.4** e faixa **LABORATÓRIO**. `/health` deve indicar `status=ok` e `lab_http_enabled=true`. Se usar túnel no navegador, o comando do Player deve continuar apontando para **172.29.223.202:18082**, nunca `127.0.0.1:28082`.
+Abra `http://192.0.2.30:18082`. Leia a credencial inicial apenas no arquivo privado local, entre e troque a senha. Confirme servidor **2.4.0-rc.4** e faixa **LABORATÓRIO**. `/health` deve indicar `status=ok` e `lab_http_enabled=true`. Se usar túnel no navegador, o comando do Player deve continuar apontando para **192.0.2.30:18082**, nunca `127.0.0.1:28082`.
 
 ## 5. Terminal gráfico Debian — preflight real, sem consumir código
 
@@ -98,8 +98,8 @@ Esperado: checks `system_missing_unit`, `user_missing_unit`, `graphical_connecti
 
    ```bash
    export DS_ENVIRONMENT=lab
-   export DS_WEB_ALLOWED_ORIGINS=http://10.4.250.83:82
-   bash ./bootstrap/install_player.sh --server http://172.29.223.202:18082 --tv-id TV-AUDIT-RC4 --player-user arvedi --lab-http
+   export DS_WEB_ALLOWED_ORIGINS=http://192.0.2.10:8000
+   bash ./bootstrap/install_player.sh --server http://192.0.2.30:18082 --tv-id TV-AUDIT-RC4 --player-user arvedi --lab-http
    ```
 
    O painel deve apresentar comando equivalente. Digite o código no prompt oculto. O script solicita sudo para operações administrativas.
@@ -107,12 +107,12 @@ Esperado: checks `system_missing_unit`, `user_missing_unit`, `graphical_connecti
 
 ## 7. Painel — imagem, vídeo e página web
 
-Cadastre imagem, MP4 pequeno e página `http://10.4.250.83:82/` com timeout **30 s**; publique playlist **imagem → MP4 → página web → imagem**. Observe a execução real, transições, progresso do MP4 e dashboard. Não exija `postMessage` da página externa. Registre separadamente carregamento, exibição iniciada e confirmação visual humana; telemetria de iframe não prova fidelidade visual.
+Cadastre imagem, MP4 pequeno e página `http://192.0.2.10:8000/` com timeout **30 s**; publique playlist **imagem → MP4 → página web → imagem**. Observe a execução real, transições, progresso do MP4 e dashboard. Não exija `postMessage` da página externa. Registre separadamente carregamento, exibição iniciada e confirmação visual humana; telemetria de iframe não prova fidelidade visual.
 
 Para o teste automatizado direto do dashboard, sem pytest e sem substituir a URL por falhas sintéticas, execute este **comando principal de observação**:
 
 ```bash
-python3 "$HOME/signage-http-rc4/scripts/functional_lab.py" --dashboard-url http://10.4.250.83:82/ --duration 60 --web-timeout 30
+python3 "$HOME/signage-http-rc4/scripts/functional_lab.py" --dashboard-url http://192.0.2.10:8000/ --duration 60 --web-timeout 30
 ```
 
 Ele cria HOME/perfil/portas próprios e imprime o caminho do relatório. Faça essa observação separada da avaliação visual do Player instalado para não confundir as janelas. Depois execute o cenário sintético, também isolado, que mantém indisponibilidade/timeout/cache/watchdog:

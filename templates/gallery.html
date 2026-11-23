@@ -16,7 +16,7 @@
 <form method="post" action="/admin/web" style="display:grid;gap:10px;margin-top:12px">
 <label>Página <select name="content_id"><option value="0">Nova página</option>{% for c in contents if c.content_type == 'web' and c.can_edit %}<option value="{{ c.id }}">Editar {{ c.name }}</option>{% endfor %}</select></label>
 <label>Nome <input name="name" required maxlength="200"></label>
-<label>URL autorizada <input name="url" type="url" required placeholder="http://10.4.250.83:82/"></label>
+<label>URL autorizada <input name="url" type="url" required placeholder="http://192.0.2.10:8000/"></label>
 <label>Imagem de contingência (opcional) <select name="fallback_id"><option value="0">Sem imagem de contingência</option>{% for c in contents if c.content_type == 'image' %}<option value="{{ c.id }}">{{ c.name }}</option>{% endfor %}</select></label>
 <label>Timeout de carregamento (segundos) <input name="timeout" type="number" value="10" min="1" max="60" required></label>
 <p>Defina a duração de cada ocorrência na playlist. A TV exibe a página diretamente; a contingência, se escolhida, só aparece quando a página não carrega. Ao editar, preencha os novos valores e publique novamente.</p>

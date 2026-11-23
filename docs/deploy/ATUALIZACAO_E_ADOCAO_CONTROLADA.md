@@ -103,10 +103,10 @@ sudo systemctl status digital-signage.service --no-pager
 sudo journalctl -t digital-signage-operations -n 100 --no-pager
 sudo journalctl -u digital-signage.service -n 150 --no-pager
 curl --fail --silent --show-error --noproxy '*' http://127.0.0.1:8000/health
-curl --fail --silent --show-error --noproxy '*' http://signage.amb.local/health
+curl --fail --silent --show-error --noproxy '*' http://signage.example.com/health
 sudo bash /opt/digital-signage/app/deploy/linux/preflight-server.sh --mode online
 sudo git -C /opt/digital-signage/app rev-parse HEAD
-curl --fail --silent --show-error --noproxy '*' http://signage.amb.local/bootstrap/install.sh \
+curl --fail --silent --show-error --noproxy '*' http://signage.example.com/bootstrap/install.sh \
   | grep -nE -- '--player-user|--adopt-legacy|Existing Player/configuration'
 ```
 
@@ -150,7 +150,7 @@ sudo test -d /home/arvedi/DigitalSignagePlayer.backup-consistente-antes-rc1
 sudo cmp -s /home/arvedi/DigitalSignagePlayer/player.env \
   /home/arvedi/DigitalSignagePlayer.backup-consistente-antes-rc1/player.env
 sudo grep '^DS_TV_ID=' /home/arvedi/DigitalSignagePlayer/player.env
-curl --fail --silent --show-error --noproxy '*' http://signage.amb.local/health
+curl --fail --silent --show-error --noproxy '*' http://signage.example.com/health
 ```
 
 Esperado: hash OK, aarch64, Python 3.11.2, systemd 252, home correto e identidade

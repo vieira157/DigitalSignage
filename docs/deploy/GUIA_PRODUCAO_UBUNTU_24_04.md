@@ -2,7 +2,7 @@
 
 **Aplicação:** Digital Signage  
 **Servidor:** Ubuntu Server 24.04 LTS  
-**Endereço:** `http://signage.amb.local`  
+**Endereço:** `http://signage.example.com` (exemplo: substitua pelo nome DNS real do servidor)  
 **Proxy:** Nginx  
 **Data da auditoria:** 20/10/2026  
 **Base analisada:** branch `redesign-workspace-v4`, commit local `b195a4f`
@@ -22,7 +22,7 @@ virtual host se ainda não existir, executa preflight e inicia o serviço. Não
 sobrescreve `server.env` ou um virtual host já presente.
 
 ```bash
-(cd /opt/digital-signage/app && sudo bash deploy/linux/complete-install.sh --start-new --transport http --host signage.amb.local)
+(cd /opt/digital-signage/app && sudo bash deploy/linux/complete-install.sh --start-new --transport http --host signage.example.com)
 ```
 
 `--transport http` é o modo interno sem TLS (HTTPS pelo instalador: etapa T4).
@@ -33,7 +33,7 @@ só é anunciada após a prova funcional (login com CSRF, autoteste administrati
 com upload e escrita no banco, API de Dispositivo), não apenas `GET /health`.
 
 Guarde a senha inicial apresentada no terminal. Acesse
-`http://signage.amb.local`, entre como `admin` e altere sua senha na página
+`http://signage.example.com`, entre como `admin` e altere sua senha na página
 **Usuários**. A segunda chamada exige que pelo menos um administrador ativo
 tenha concluído a troca, remove a senha inicial de `server.env`, reinicia,
 verifica a saúde, cria o primeiro backup e habilita os timers:
@@ -116,8 +116,8 @@ Todas as operações destrutivas de servidor usam o lock
 3. SQLite íntegro e armazenado em disco local.
 4. Diretórios `media`, `releases` e `upload-tmp` graváveis pelo usuário da
    aplicação.
-5. DNS interno resolvendo `signage.amb.local` para o servidor.
-6. Players com `DS_SERVER_BASE=http://signage.amb.local` e token válido.
+5. DNS interno resolvendo `signage.example.com` para o servidor.
+6. Players com `DS_SERVER_BASE=http://signage.example.com` e token válido.
 7. Backup local validado e cópia externa/off-site.
 
 ### 1.5 Inconsistências encontradas
@@ -135,7 +135,7 @@ Todas as operações destrutivas de servidor usam o lock
    protegidas por assinatura RSA e SHA-256. A aplicação já aceita `https`
    (`DS_COOKIE_SECURE=1`), mas o instalador HTTPS e a migração são etapas futuras.
 3. `player/services/player.env.example` ainda exemplifica acesso direto à porta
-   8000. Em produção, use `http://signage.amb.local`, sem `:8000`.
+   8000. Em produção, use `http://signage.example.com`, sem `:8000`.
 4. `player/manifest.json` declara `3.2.1-stable`, enquanto
    `player/local_player.py` declara `3.2.2-stability-preview`. Não publique esse
    diretório como release até reconciliar e testar a versão.
@@ -190,7 +190,7 @@ suíte aprovada no Ubuntu.
   deve reservar: mídias ativas + releases + temporários da aplicação +
   buffering do Nginx + pelo menos 14 backups + 30% de margem.
 - Não colocar o arquivo SQLite em NFS, SMB ou outro compartilhamento de rede.
-- IP estático ou reserva DHCP e entrada DNS `signage.amb.local`.
+- IP estático ou reserva DHCP e entrada DNS `signage.example.com`.
 
 ### 2.2 Pacotes Ubuntu
 
@@ -260,7 +260,7 @@ export REPO_HTTPS_URL='https://SEU-SERVIDOR-GIT/GRUPO/DigitalSignage.git'
 export COMMIT_SHA='COLE_AQUI_O_SHA_COMPLETO_DE_40_CARACTERES'
 
 test "${#COMMIT_SHA}" -eq 40
-getent hosts signage.amb.local
+getent hosts signage.example.com
 
 apt-get update
 DEBIAN_FRONTEND=noninteractive apt-get upgrade -y
@@ -340,7 +340,7 @@ DS_INITIAL_CREDENTIALS_FILE=/var/lib/digital-signage/first_admin_credentials.txt
 DS_SESSION_TTL_SECONDS=43200
 DS_PASSWORD_ITERATIONS=210000
 DS_TRANSPORT=http
-DS_PUBLIC_BASE_URL=http://signage.amb.local
+DS_PUBLIC_BASE_URL=http://signage.example.com
 DS_COOKIE_SECURE=0
 DS_REQUIRE_DEVICE_TOKEN=1
 DS_ALLOW_LEGACY_PUBLIC_MEDIA=0
@@ -402,11 +402,11 @@ systemctl daemon-reload
 systemctl enable --now digital-signage.service
 bash deploy/linux/preflight-server.sh --mode online
 curl -fsS http://127.0.0.1:8000/health
-curl -fsS -H 'Host: signage.amb.local' http://127.0.0.1/health
-curl -fsS http://signage.amb.local/health
+curl -fsS -H 'Host: signage.example.com' http://127.0.0.1/health
+curl -fsS http://signage.example.com/health
 ```
 
-Acesse `http://signage.amb.local`, autentique-se, troque a senha se aplicável e
+Acesse `http://signage.example.com`, autentique-se, troque a senha se aplicável e
 então remova a senha inicial do ambiente:
 
 ```bash
@@ -486,7 +486,7 @@ Salvar em `/etc/nginx/sites-available/digital-signage`:
 server {
     listen 80;
     listen [::]:80;
-    server_name signage.amb.local;
+    server_name signage.example.com;
 
     server_tokens off;
     client_max_body_size 2g;
@@ -527,7 +527,7 @@ Validar após cada mudança:
 ```bash
 nginx -t
 systemctl reload nginx
-curl -fsS -H 'Host: signage.amb.local' http://127.0.0.1/health
+curl -fsS -H 'Host: signage.example.com' http://127.0.0.1/health
 tail -n 100 /var/log/nginx/digital-signage-error.log
 ```
 
@@ -557,16 +557,16 @@ equivalentes. Não libere TCP 8000. Valide no servidor:
 
 ```bash
 ss -lntp | grep -E '(:80|:8000)'
-getent hosts signage.amb.local
-curl -fsS http://signage.amb.local/health
+getent hosts signage.example.com
+curl -fsS http://signage.example.com/health
 ```
 
 Valide em pelo menos um Raspberry Pi:
 
 ```bash
-getent hosts signage.amb.local
-curl -fsS http://signage.amb.local/health
-curl -I http://signage.amb.local/login
+getent hosts signage.example.com
+curl -fsS http://signage.example.com/health
+curl -I http://signage.example.com/login
 systemctl --user status digital-signage-player.service --no-pager
 journalctl --user -u digital-signage-player.service -n 100 --no-pager
 ```
@@ -574,7 +574,7 @@ journalctl --user -u digital-signage-player.service -n 100 --no-pager
 No `player.env`, use:
 
 ```text
-DS_SERVER_BASE=http://signage.amb.local
+DS_SERVER_BASE=http://signage.example.com
 ```
 
 Mantenha o token somente no dispositivo, com permissão restrita. Teste
@@ -659,7 +659,7 @@ bash deploy/linux/restore-server.sh \
   --confirm-restore
 bash deploy/linux/preflight-server.sh --mode online
 sqlite3 /var/lib/digital-signage/digital_signage.db 'PRAGMA integrity_check;'
-curl -fsS http://signage.amb.local/health
+curl -fsS http://signage.example.com/health
 ```
 
 O restore aceita apenas um filho direto de `/var/backups/digital-signage`, sem
@@ -710,7 +710,7 @@ bash deploy/linux/preflight-server.sh --mode online
 git rev-parse HEAD
 systemctl status digital-signage.service --no-pager
 journalctl -u digital-signage.service --since '-15 minutes' --no-pager
-curl -fsS http://signage.amb.local/health
+curl -fsS http://signage.example.com/health
 ```
 
 Falhas detectadas durante o fluxo restauram código e virtualenv anteriores. Se
@@ -725,14 +725,14 @@ Registrar data, responsável e evidência para cada item:
 - [ ] Commit implantado é o SHA aprovado e o checkout está limpo.
 - [ ] `preflight-server.sh --mode offline` concluído sem bloqueios.
 - [ ] `systemd-analyze verify` e `nginx -t` concluídos sem erro.
-- [ ] Aplicação acessível em `http://signage.amb.local`.
+- [ ] Aplicação acessível em `http://signage.example.com`.
 - [ ] `/health` responde `status=ok` localmente e pelo Nginx.
 - [ ] Login funciona e senha inicial foi removida do arquivo de ambiente.
 - [ ] Perfis e permissões de Tela foram validados com usuário não administrador.
 - [ ] Upload de JPG/PNG/WEBP/GIF e MP4 real funciona.
 - [ ] Upload inválido, acima do limite e ZIP de release inválido são rejeitados.
 - [ ] Reprodução e Range de vídeo funcionam via Nginx.
-- [ ] Um Raspberry piloto resolve DNS e usa `http://signage.amb.local`.
+- [ ] Um Raspberry piloto resolve DNS e usa `http://signage.example.com`.
 - [ ] Provisionamento/token do Raspberry piloto funciona.
 - [ ] Playlist, cache offline, heartbeat e comandos do piloto funcionam.
 - [ ] Reprodução física no display foi conferida; heartbeat sozinho não prova imagem.
@@ -760,7 +760,7 @@ Após reconectar:
 systemctl is-active nginx digital-signage.service
 systemctl is-enabled nginx digital-signage.service \
   digital-signage-backup.timer digital-signage-retention.timer
-curl -fsS http://signage.amb.local/health
+curl -fsS http://signage.example.com/health
 systemctl list-timers --all | grep digital-signage
 ```
 
@@ -795,7 +795,7 @@ Diariamente, o monitoramento deve confirmar serviço, proxy, saúde, espaço e
 
 ```bash
 systemctl is-active digital-signage.service nginx
-curl -fsS http://signage.amb.local/health
+curl -fsS http://signage.example.com/health
 df -h /opt /var/lib/digital-signage /var/backups/digital-signage
 journalctl -u digital-signage.service --since today --priority warning
 journalctl -u digital-signage-backup.service --since '-2 days' --no-pager

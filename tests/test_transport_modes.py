@@ -334,14 +334,14 @@ def ops():
 def test_example_env_is_coherent_internal_http(ops):
     values = ops.validate_env(ROOT / "deploy/linux/digital-signage.env.example")
     policy = ops.transport_of(values)
-    assert (policy.transport, policy.public_base_url) == ("http", "http://signage.amb.local")
+    assert (policy.transport, policy.public_base_url) == ("http", "http://signage.example.com")
 
 
 @pytest.mark.parametrize("change", [
     lambda text: text.replace("DS_TRANSPORT=http\n", ""),
     lambda text: text.replace("DS_COOKIE_SECURE=0", "DS_COOKIE_SECURE=1"),
     lambda text: text.replace("DS_PUBLIC_BASE_URL=http://", "DS_PUBLIC_BASE_URL=https://"),
-    lambda text: text + "DS_ENVIRONMENT=lab\nDS_LAB_ALLOW_HTTP=1\nDS_PLAYER_SERVER_BASE=http://signage.amb.local\n",
+    lambda text: text + "DS_ENVIRONMENT=lab\nDS_LAB_ALLOW_HTTP=1\nDS_PLAYER_SERVER_BASE=http://signage.example.com\n",
 ])
 def test_validate_env_rejects_contradictory_transport(ops, tmp_path, change):
     env = tmp_path / "server.env"
@@ -356,7 +356,7 @@ def test_nginx_template_renders_reference_example(ops):
     example = (ROOT / "deploy/linux/nginx-digital-signage.conf.example").read_text(encoding="utf-8")
     body = lambda text: [line for line in text.splitlines() if line.strip() and not line.lstrip().startswith("#")]
     assert body(rendered) == body(example)
-    assert "server_name signage.amb.local;" in rendered and "@SERVER_NAME@" not in rendered
+    assert "server_name signage.example.com;" in rendered and "@SERVER_NAME@" not in rendered
     custom = ops.render_nginx(dict(values, DS_PUBLIC_BASE_URL="http://signage.arvedi.local"))
     assert "server_name signage.arvedi.local;" in custom and "listen 443" not in custom
     with pytest.raises(ValueError):
@@ -478,8 +478,8 @@ def test_pre_t1_env_strict_for_preflight_tolerated_for_operations(ops, tmp_path)
 
 @pytest.mark.parametrize("change", [
     lambda text: text.replace("DS_COOKIE_SECURE=0", "DS_COOKIE_SECURE=1"),      # old rule kept
-    lambda text: text + "DS_PUBLIC_BASE_URL=http://signage.amb.local\n",         # half-configured
-    lambda text: text + "DS_ENVIRONMENT=lab\nDS_LAB_ALLOW_HTTP=1\nDS_PLAYER_SERVER_BASE=http://signage.amb.local\n",
+    lambda text: text + "DS_PUBLIC_BASE_URL=http://signage.example.com\n",         # half-configured
+    lambda text: text + "DS_ENVIRONMENT=lab\nDS_LAB_ALLOW_HTTP=1\nDS_PLAYER_SERVER_BASE=http://signage.example.com\n",
     lambda text: text.replace("DS_MEDIA_DIR=/var/lib/digital-signage/media", "DS_MEDIA_DIR=/srv/media"),
 ])
 def test_operational_validation_keeps_previous_rules(ops, tmp_path, change):
@@ -554,7 +554,7 @@ def test_fresh_install_replaces_only_untouched_example_defaults(ops, tmp_path):
     ops.validate_env(env)
     customized = tmp_path / "custom.env"
     customized.write_text(example.read_text(encoding="utf-8").replace(
-        "DS_PUBLIC_BASE_URL=http://signage.amb.local", "DS_PUBLIC_BASE_URL=http://operador.arvedi.local"), newline="\n")
+        "DS_PUBLIC_BASE_URL=http://signage.example.com", "DS_PUBLIC_BASE_URL=http://operador.arvedi.local"), newline="\n")
     with pytest.raises(ValueError, match="diferentes"):
         ops.configure_transport(customized, "http", "signage.arvedi.local", replace_example_defaults=True)
 

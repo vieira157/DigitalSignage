@@ -363,19 +363,19 @@ def test_invalid_web_urls_are_refused(rt, url):
 
 
 def test_web_origins_come_from_synced_playlist(rt, monkeypatch):
-    state = _web_state("http://10.4.250.83:82/", "https://example.com/a?b=1", "javascript:bad")
-    assert rt.mod.allowed_web_origins(state) == {"http://10.4.250.83:82", "https://example.com:443"}
-    assert rt.mod.frame_policy(state) == ("frame-src http://10.4.250.83:82 https://example.com:443; "
+    state = _web_state("http://192.0.2.10:8000/", "https://example.com/a?b=1", "javascript:bad")
+    assert rt.mod.allowed_web_origins(state) == {"http://192.0.2.10:8000", "https://example.com:443"}
+    assert rt.mod.frame_policy(state) == ("frame-src http://192.0.2.10:8000 https://example.com:443; "
                                           "object-src 'none'; base-uri 'none'")
     assert rt.mod.frame_policy({}) .startswith("frame-src 'none';")
-    monkeypatch.setenv("DS_WEB_ALLOWED_ORIGINS", "http://10.4.250.83:82")
-    assert rt.mod.allowed_web_origins(state) == {"http://10.4.250.83:82"}   # device restriction
+    monkeypatch.setenv("DS_WEB_ALLOWED_ORIGINS", "http://192.0.2.10:8000")
+    assert rt.mod.allowed_web_origins(state) == {"http://192.0.2.10:8000"}   # device restriction
 
 
 def test_sync_refuses_invalid_web_item(rt):
     with pytest.raises(ValueError):
         rt.mod.rewrite_urls_to_local(_web_state("javascript:alert(1)"))
-    assert rt.mod.rewrite_urls_to_local(_web_state("http://10.4.250.83:82/"))["playlist"]
+    assert rt.mod.rewrite_urls_to_local(_web_state("http://192.0.2.10:8000/"))["playlist"]
 
 
 def test_web_probe_and_csp_over_real_http(rt):
@@ -412,13 +412,13 @@ def test_new_web_origin_restarts_browser_after_sync(rt, monkeypatch):
     restarts = []
     monkeypatch.setattr(rt.mod, "browser_running", lambda: True)
     monkeypatch.setattr(rt.mod, "restart_browser", lambda reason: restarts.append(reason))
-    data = _web_state("http://10.4.250.83:82/")
+    data = _web_state("http://192.0.2.10:8000/")
     monkeypatch.setattr(rt.mod, "fetch_json", lambda url: data if not url.endswith("/cache-manifest") else {})
     monkeypatch.setattr(rt.mod, "SERVER_BASE", "http://192.0.2.1:8000")
     rt.mod.served_web_origins.clear()
     assert rt.mod.sync_once() is True
-    assert restarts == ["nova origem web: http://10.4.250.83:82"]
-    rt.mod.served_web_origins.update({"http://10.4.250.83:82"})   # page reloaded with new CSP
+    assert restarts == ["nova origem web: http://192.0.2.10:8000"]
+    rt.mod.served_web_origins.update({"http://192.0.2.10:8000"})   # page reloaded with new CSP
     assert rt.mod.sync_once() is True and len(restarts) == 1
 
 

@@ -101,7 +101,7 @@ Edite `/etc/digital-signage/server.env` (`nano /etc/digital-signage/server.env`)
 
 - `DS_RELEASE_TRUST_KEY=/etc/digital-signage/player-release-public.pem` (já vem no exemplo);
 - `DS_ENVIRONMENT=production` (releases candidatas no canal `pilot`; finais no `production`);
-- `DS_WEB_ALLOWED_ORIGINS=` com as origens dos dashboards, ex.: `http://10.4.250.83:82`;
+- `DS_WEB_ALLOWED_ORIGINS=` com as origens dos dashboards, ex.: `http://192.0.2.10:8000`;
 - `DS_REQUIRE_DEVICE_TOKEN=1` (já vem no exemplo).
 
 ```bash

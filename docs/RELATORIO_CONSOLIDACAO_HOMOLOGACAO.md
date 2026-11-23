@@ -125,7 +125,7 @@ Use [HOMOLOGACAO_CANDIDATA_3.3.0_RC2.md](HOMOLOGACAO_CANDIDATA_3.3.0_RC2.md): co
 Dentro da extração nova, na sessão gráfica do usuário comum da VM, o comando principal é:
 
 ```bash
-python3 scripts/functional_lab.py --dashboard-url http://10.4.250.83:82/ --duration 60 --web-timeout 30
+python3 scripts/functional_lab.py --dashboard-url http://192.0.2.10:8000/ --duration 60 --web-timeout 30
 ```
 
 Registre observação visual humana junto ao relatório. Para falhas sintéticas, rode separadamente `python3 scripts/functional_lab.py`. Não há exigência de aguardar pytest para executar nenhum desses dois comandos.

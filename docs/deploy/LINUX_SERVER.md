@@ -1,6 +1,6 @@
 # Servidor Digital Signage — preparação, homologação e operação Linux
 
-Destino: `http://signage.amb.local`, HTTP TCP 80, Nginx já administrado pela
+Destino: `http://signage.example.com` (nome de exemplo; use o nome DNS real do servidor), HTTP TCP 80, Nginx já administrado pela
 infraestrutura. Não configurar HTTPS, certificados, Certbot ou redirects HTTPS
 nesta etapa. Porta 8000 exclusiva de loopback. Nenhum IP do ambiente é versionado.
 
@@ -14,7 +14,7 @@ Para uma instalação **sem banco anterior**, depois de instalar os pacotes Ubun
 e colocar o checkout aprovado em `/opt/digital-signage/app`, execute:
 
 ```bash
-(cd /opt/digital-signage/app && sudo bash deploy/linux/complete-install.sh --start-new --transport http --host signage.amb.local)
+(cd /opt/digital-signage/app && sudo bash deploy/linux/complete-install.sh --start-new --transport http --host signage.example.com)
 ```
 
 `--host` define `DS_PUBLIC_BASE_URL` (endereço de navegadores e Players) e o
@@ -26,7 +26,7 @@ o preflight é que passa a reprovar "transporte não configurado". Depois de atu
 para esta versão (o subcomando abaixo não existe nas versões anteriores):
 
 ```bash
-cd /opt/digital-signage/app && sudo python3 deploy/linux/server_ops.py configure-transport --transport http --host signage.amb.local
+cd /opt/digital-signage/app && sudo python3 deploy/linux/server_ops.py configure-transport --transport http --host signage.example.com
 ```
 
 ```bash
@@ -74,7 +74,7 @@ sudo install -o root -g root -m 0644 release-public.pem /etc/digital-signage/pla
    `DS_RELEASE_TRUST_KEY=/etc/digital-signage/player-release-public.pem`,
    `DS_ENVIRONMENT` (`production`; releases candidatas no canal `pilot`) e
    preencha `DS_WEB_ALLOWED_ORIGINS` com as origens dos dashboards, por exemplo
-   `DS_WEB_ALLOWED_ORIGINS=http://10.4.250.83:82`.
+   `DS_WEB_ALLOWED_ORIGINS=http://192.0.2.10:8000`.
 4. `sudo systemctl restart digital-signage.service` e confira `/health`.
 
 A chave privada correspondente nunca fica no servidor, no Player ou no
@@ -366,13 +366,13 @@ Observar disco, reinícios, `/health`, falhas de upload e eventos dos Players.
 2. Validar DNS e acesso a partir de cada segmento, inclusive o Raspberry piloto:
 
    ```powershell
-   nslookup signage.amb.local
-   Test-NetConnection signage.amb.local -Port 80
+   nslookup signage.example.com
+   Test-NetConnection signage.example.com -Port 80
    ```
 
    ```bash
-   getent hosts signage.amb.local
-   curl -I http://signage.amb.local
+   getent hosts signage.example.com
+   curl -I http://signage.example.com
    ```
 
    `.local` pode interagir com mDNS/NSS. `nslookup` isoladamente não prova que o
@@ -413,7 +413,7 @@ Observar disco, reinícios, `/health`, falhas de upload e eventos dos Players.
     Playlists, Agendamentos (America/Sao_Paulo), Telas, Releases e Auditoria.
 12. Executar backup e ensaio de restore em VM isolada. Conferir conteúdo após restore.
 13. Em Raspberry de homologação, alterar apenas `DS_SERVER_BASE` para
-    `http://signage.amb.local`; validar DNS, token, heartbeat, sincronização,
+    `http://signage.example.com`; validar DNS, token, heartbeat, sincronização,
     reprodução, comandos e download de releases. Nenhum serviço do Pi é alterado
     implicitamente pela migração do Servidor.
 14. Observar por pelo menos um ciclo operacional completo acordado com a equipe,

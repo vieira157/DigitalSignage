@@ -27,7 +27,7 @@ Se o diretório já existir, escolha outro diretório novo; não sobrescreva res
 ## Comando principal: dashboard real
 
 ```bash
-python3 scripts/functional_lab.py --dashboard-url http://10.4.250.83:82/ --duration 60 --web-timeout 30
+python3 scripts/functional_lab.py --dashboard-url http://192.0.2.10:8000/ --duration 60 --web-timeout 30
 ```
 
 O teste cria diretório, HOME, perfil Firefox e portas loopback próprios. Não usa tokens, banco ou playlists da homologação anterior. A URL real permanece a mesma durante toda a observação: não há substituição por endpoints sintéticos, perda de rede injetada ou encerramento proposital do Firefox durante os 60 segundos. Ao concluir, somente o Player e o perfil criados pelo teste são encerrados. A janela de laboratório pode cobrir a janela legada; isso não modifica seu serviço ou perfil.
@@ -65,7 +65,7 @@ env -i HOME="$LAB_DATA" PATH="$PATH" \
   DS_RELEASE_DIR="$LAB_DATA/releases" \
   DS_UPLOAD_TEMP_DIR="$LAB_DATA/upload-tmp" \
   DS_INITIAL_CREDENTIALS_FILE="$LAB_DATA/initial-credentials.txt" \
-  DS_WEB_ALLOWED_ORIGINS=http://10.4.250.83:82 \
+  DS_WEB_ALLOWED_ORIGINS=http://192.0.2.10:8000 \
   "$LAB_ROOT/.server-lab-venv/bin/python" -m uvicorn app:app --host 127.0.0.1 --port 18082
 ```
 

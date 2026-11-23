@@ -63,7 +63,7 @@ env -i HOME="$LAB_DATA" PATH="$PATH" \
   DS_MEDIA_DIR="$LAB_DATA/media" DS_RELEASE_DIR="$LAB_DATA/releases" \
   DS_UPLOAD_TEMP_DIR="$LAB_DATA/upload-tmp" \
   DS_INITIAL_CREDENTIALS_FILE="$LAB_DATA/initial-credentials.txt" \
-  DS_WEB_ALLOWED_ORIGINS=http://10.4.250.83:82 \
+  DS_WEB_ALLOWED_ORIGINS=http://192.0.2.10:8000 \
   "$LAB_ROOT/.server-lab-venv/bin/python" -m uvicorn app:app --host "$LAB_SERVER_IP" --port 18082
 ```
 
@@ -102,7 +102,7 @@ Registre atualização e rollback separadamente como PASS/FAIL, com horários, v
 Opcional, para observar novamente o dashboard sem alterar essa instalação:
 
 ```bash
-python3 scripts/functional_lab.py --dashboard-url http://10.4.250.83:82/ --duration 60 --web-timeout 30
+python3 scripts/functional_lab.py --dashboard-url http://192.0.2.10:8000/ --duration 60 --web-timeout 30
 ```
 
 Esse último comando continua criando HOME/perfil/portas próprios e não exige pytest. A evidência já informada pelo responsável — dashboard rc.2 exibido por 60,3 segundos — permanece válida para a rc.2.
