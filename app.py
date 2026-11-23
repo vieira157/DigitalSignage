@@ -128,7 +128,7 @@ async def sensitive_transport(request: Request, call_next):
         return JSONResponse({"detail":"TRANSPORT_TLS: HTTPS obrigatório; HTTP somente com DS_TRANSPORT=http ou LAB explícito"},403)
     return await call_next(request)
 APP_TIMEZONE = ZoneInfo("America/Sao_Paulo")
-APP_VERSION = "2.4.0-rc.4"
+APP_VERSION = "2.5.0-rc.1"
 OFFICIAL_PLAYER_VERSION = "3.2.2-stable"
 MIN_PASSWORD_LENGTH = 12
 LOGIN_WINDOW_SECONDS = 15 * 60
@@ -1375,6 +1375,16 @@ def init_db():
 
     # Snapshot publicado de cada playlist.
     # playlist_items continua sendo o RASCUNHO editável.
+    # R04: the v1.3 legacy migration below may only run when this table is
+    # being introduced (pre-v1.3 database), never on later restarts.
+    publications_preexisting = conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='playlist_publications'").fetchone() is not None
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS schema_migrations (
+            name TEXT PRIMARY KEY,
+            applied_at REAL NOT NULL
+        )
+    """)
     conn.execute("""
         CREATE TABLE IF NOT EXISTS playlist_publications (
             playlist_id INTEGER PRIMARY KEY,
@@ -1416,15 +1426,23 @@ def init_db():
 
     # Migração v1.3: playlists já existentes com itens tornam-se
     # versão publicada 1 para não interromper TVs após a atualização.
-    legacy_playlists = conn.execute("""
-        SELECT DISTINCT playlists.id
-        FROM playlists
-        INNER JOIN playlist_items
-            ON playlist_items.playlist_id = playlists.id
-        LEFT JOIN playlist_publications
-            ON playlist_publications.playlist_id = playlists.id
-        WHERE playlist_publications.playlist_id IS NULL
-    """).fetchall()
+    # R04: runs once, only on a database that predates playlist_publications.
+    # On any later restart a never-published playlist stays a draft until an
+    # explicit publication (it used to become version 1 on every startup).
+    migration = "v1.3_legacy_playlist_publications"
+    legacy_playlists = []
+    if conn.execute("SELECT 1 FROM schema_migrations WHERE name=?", (migration,)).fetchone() is None:
+        if not publications_preexisting:
+            legacy_playlists = conn.execute("""
+                SELECT DISTINCT playlists.id
+                FROM playlists
+                INNER JOIN playlist_items
+                    ON playlist_items.playlist_id = playlists.id
+                LEFT JOIN playlist_publications
+                    ON playlist_publications.playlist_id = playlists.id
+                WHERE playlist_publications.playlist_id IS NULL
+            """).fetchall()
+        conn.execute("INSERT INTO schema_migrations(name, applied_at) VALUES(?, ?)", (migration, time.time()))
 
     for legacy in legacy_playlists:
         snapshot = build_playlist_snapshot(conn, legacy["id"])
@@ -2242,6 +2260,33 @@ def content_for_media_path(conn, relative_path: str):
     return None
 
 
+def content_in_current_publication(conn, content_id: int, tv_id: str | None = None) -> bool:
+    """True when a current publication (not history) contains the content;
+    with ``tv_id``, only publications assigned or scheduled for that TV."""
+    if tv_id is None:
+        rows = conn.execute("SELECT snapshot_json FROM playlist_publications").fetchall()
+    else:
+        rows = conn.execute(
+            """
+            SELECT snapshot_json FROM playlist_publications
+            WHERE playlist_id IN (
+                SELECT playlist_id FROM tv_playlists WHERE tv_id = ?
+                UNION
+                SELECT playlist_id FROM schedules WHERE tv_id = ? AND enabled = 1
+            )
+            """,
+            (tv_id, tv_id),
+        ).fetchall()
+    for row in rows:
+        try:
+            items = json.loads(row[0] or "{}").get("items", [])
+        except (json.JSONDecodeError, TypeError, AttributeError):
+            continue
+        if any(isinstance(item, dict) and item.get("content_id") == content_id for item in items):
+            return True
+    return False
+
+
 def content_is_authorized_for_tv(conn, content_id: int, tv_id: str) -> bool:
     if conn.execute(
         "SELECT 1 FROM tv_contents WHERE tv_id = ? AND content_id = ?",
@@ -2282,7 +2327,12 @@ def protected_media(request: Request, relative_path: str):
     conn = get_db()
     try:
         content = content_for_media_path(conn, relative_path)
-        if not content or content["archived_at"] is not None:
+        if not content:
+            raise HTTPException(status_code=404, detail="Mídia não encontrada.")
+        # R08: archived media stays available only while a CURRENT publication
+        # still references it (until the next publication replaces it).
+        archived = content["archived_at"] is not None
+        if archived and not content_in_current_publication(conn, content["id"]):
             raise HTTPException(status_code=404, detail="Mídia não encontrada.")
 
         user = current_user_from_request(request)
@@ -2291,10 +2341,12 @@ def protected_media(request: Request, relative_path: str):
         else:
             device_tv_id = authenticated_device_tv_id(request, conn)
             if device_tv_id:
-                authorized = content_is_authorized_for_tv(
-                    conn, content["id"], device_tv_id
+                authorized = (
+                    content_in_current_publication(conn, content["id"], device_tv_id)
+                    if archived else
+                    content_is_authorized_for_tv(conn, content["id"], device_tv_id)
                 )
-            elif os.getenv("DS_ALLOW_LEGACY_PUBLIC_MEDIA", "0") == "1":
+            elif os.getenv("DS_ALLOW_LEGACY_PUBLIC_MEDIA", "0") == "1" and not archived:
                 authorized = bool(content_tv_ids(conn, content["id"]))
             else:
                 authorized = False
@@ -2511,21 +2563,6 @@ def content_usage(conn, content_id):
     return sorted(names), protected
 
 
-def archived_content_ids(conn):
-    rows = conn.execute(
-        """
-        SELECT id
-        FROM contents
-        WHERE archived_at IS NOT NULL
-        """
-    ).fetchall()
-
-    return {
-        int(row["id"])
-        for row in rows
-    }
-
-
 def normalize_playlist_positions(conn, playlist_id):
     rows = conn.execute(
         "SELECT id FROM playlist_items WHERE playlist_id = ? ORDER BY position, id",
@@ -2567,7 +2604,8 @@ def delete_content_safe(conn, content_id):
     return (
         True,
         "Conteúdo arquivado. "
-        "O arquivo físico foi preservado no servidor."
+        "O arquivo físico foi preservado no servidor. "
+        "Playlists já publicadas continuam exibindo-o até a próxima publicação."
     )
 
 def playlist_diff_summary(old_snapshot, new_snapshot):
@@ -2700,6 +2738,7 @@ def create_tv(request: Request,
             """,
             (clean_tv_id, name.strip(), location.strip())
         )
+        audit_event(conn, request, "tv.create", "tv", clean_tv_id, name.strip()[:200])
         conn.commit()
     except sqlite3.IntegrityError:
         created = False
@@ -2990,6 +3029,7 @@ async def upload_content(
             prepared
         )
         conn.execute("UPDATE contents SET owner_user_id=? WHERE id=?", (require_user(request)["id"], content_id))
+        audit_event(conn, request, "content.upload", "content", str(content_id), (file.filename or "")[:200])
         conn.commit()
     except Exception:
         conn.rollback()
@@ -3089,6 +3129,7 @@ def delete_content(request: Request,
     conn = get_db()
     deleted, message = delete_content_safe(conn, content_id)
     if deleted:
+        audit_event(conn, request, "content.archive", "content", str(content_id), str(message)[:300])
         conn.commit()
         kind = "success"
     else:
@@ -3149,6 +3190,7 @@ def restore_content(request: Request, content_id: int):
         (content_id,)
     )
 
+    audit_event(conn, request, "content.restore", "content", str(content_id), "Conteúdo restaurado")
     conn.commit()
     conn.close()
 
@@ -3178,6 +3220,7 @@ def rename_content(request: Request,
         conn.close()
         raise HTTPException(status_code=404, detail="Conteúdo não encontrado.")
     conn.execute("UPDATE contents SET name = ? WHERE id = ?", (clean[:300], content_id))
+    audit_event(conn, request, "content.rename", "content", str(content_id), clean[:300])
     conn.commit(); conn.close()
     return RedirectResponse(
         "/gallery?" + urlencode({"message": "Conteúdo renomeado.", "kind": "success"}),
@@ -3249,6 +3292,7 @@ async def delete_contents_bulk(request: Request):
                 "reason": message,
             })
 
+    audit_event(conn, request, "content.archive_bulk", "content", ",".join(map(str, ids))[:300], f"arquivados={archived}; bloqueados={len(blocked_items)}")
     conn.commit()
     conn.close()
 
@@ -3546,7 +3590,7 @@ def evaluate_tv_health(
     if browser_running is False:
         return (
             "error",
-            "Chromium não está em execução."
+            "Navegador do Player não está em execução."
         )
 
     playback_state = str(
@@ -3849,9 +3893,9 @@ def record_monitor_snapshot(
                     else "info"
                 ),
                 (
-                    "Chromium parado"
+                    "Navegador parado"
                     if browser_running == 0
-                    else "Chromium voltou a executar"
+                    else "Navegador voltou a executar"
                 ),
                 ""
             )
@@ -4138,6 +4182,18 @@ def heartbeat(
 
     runtime_payload = dict(data)
 
+    # Audit sync failures only on transitions (ok -> failure, failure -> ok):
+    # heartbeats arrive every few seconds and must not flood the audit log.
+    previous = conn.execute("SELECT payload_json FROM tv_runtime_status WHERE tv_id=?", (tv_id,)).fetchone()
+    try:
+        previous_status = str((json.loads(previous[0]) if previous else {}).get("sync_status") or "")
+    except (TypeError, ValueError):
+        previous_status = ""
+    if sync_status in {"offline", "error"} and last_error and previous_status not in {"offline", "error"}:
+        audit_event(conn, request, "device.sync_error", "tv", tv_id, last_error[:300])
+    elif sync_status == "ok" and previous_status in {"offline", "error"}:
+        audit_event(conn, request, "device.sync_recovered", "tv", tv_id, "Sincronização restabelecida")
+
     runtime_payload[
         "_server_received_at"
     ] = received_at
@@ -4384,6 +4440,7 @@ def players_settings_save(request: Request,
         )
     )
 
+    audit_event(conn, request, "settings.monitor", "system", "players", f"offline={offline_seconds}s; disco={disk_warning_mb}MB; sync={sync_warning_seconds}s; recomendada={recommended_player_version[:50]}")
     conn.commit()
     conn.close()
 
@@ -4510,7 +4567,7 @@ def player_details_page(
         diag("Uptime", human_duration(runtime.get("uptime_seconds")) if runtime.get("uptime_seconds") is not None else None),
         diag("Rede", runtime.get("network_type")), diag("Interface", runtime.get("network_interface")),
         diag("Sinal Wi‑Fi", runtime.get("wifi_signal")), diag("SO", runtime.get("os_version")),
-        diag("Reinícios Chromium", runtime.get("browser_restart_count")), diag("Stalls", runtime.get("stall_count")),
+        diag("Reinícios do navegador", runtime.get("browser_restart_count")), diag("Stalls", runtime.get("stall_count")),
         diag("Última recuperação", runtime.get("last_recovery_reason")), diag("HW decode", runtime.get("hw_video_decode")),
     ]
     health_labels = {"ok":"OK","warning":"Atenção","error":"Erro","offline":"Offline","maintenance":"Manutenção"}
@@ -4726,8 +4783,7 @@ def player_cache_manifest(request: Request, tv_id: str):
     resources = set()
     playlists = []
 
-    archived_ids = archived_content_ids(conn)
-
+    # R08: resources follow the published snapshot, archived or not.
     for playlist_id in playlist_ids:
         publication = conn.execute(
             """
@@ -4759,9 +4815,6 @@ def player_cache_manifest(request: Request, tv_id: str):
 
         for item in snapshot.get("items", []):
             if not isinstance(item, dict):
-                continue
-
-            if item.get("content_id") in archived_ids:
                 continue
 
             filename = item.get("filename")
@@ -4850,10 +4903,9 @@ def player_content(request: Request, tv_id: str):
                 snapshot = {}
 
             require_web_compatibility(conn, snapshot, [tv_id])
-            playlist = snapshot_to_player_playlist(
-                snapshot,
-                archived_content_ids(conn)
-            )
+            # R08: the published snapshot is what was approved for display.
+            # Archiving a content does not change it until a new publication.
+            playlist = snapshot_to_player_playlist(snapshot)
             playlist_name = snapshot.get("playlist_name") or playlist_name
             published_version = publication["version"]
 
@@ -5254,6 +5306,11 @@ def api_player_command_ack(request: Request, tv_id: str, command_id: int, data: 
             "UPDATE player_update_jobs SET status = ?, updated_at = ? WHERE command_id = ? AND tv_id = ?",
             ("completed" if status == "done" else "failed", time.time(), command_id, tv_id),
         )
+        # Terminal result reported by the device (update_player, rollback, restart...).
+        command = conn.execute("SELECT command FROM player_commands WHERE id=?", (command_id,)).fetchone()
+        audit_event(conn, request, f"device.command_{status}", "tv", tv_id, json.dumps(
+            {"command_id": command_id, "command": command[0] if command else "", "message": message[:300]},
+            ensure_ascii=False))
     conn.commit(); conn.close()
     return {"status": "ok", "server_time": time.time()}
 
@@ -5723,11 +5780,12 @@ def create_playlist(request: Request,
 
     conn = get_db()
 
-    conn.execute(
+    created = conn.execute(
         "INSERT INTO playlists (name, created_at, owner_user_id) VALUES (?, ?, ?)",
         (name, time.time(), user["id"]),
     )
 
+    audit_event(conn, request, "playlist.create", "playlist", str(created.lastrowid), name[:200])
     conn.commit()
     conn.close()
 
@@ -5816,6 +5874,7 @@ def add_playlist_items(request: Request,
             (playlist_id, content_id, position)
         )
 
+    audit_event(conn, request, "playlist.items_add", "playlist", str(playlist_id), "conteúdos=" + ",".join(map(str, content_ids))[:300])
     conn.commit()
     conn.close()
 
@@ -6053,6 +6112,7 @@ def add_playlist_item(request: Request,
         )
     )
 
+    audit_event(conn, request, "playlist.item_add", "playlist", str(playlist_id), f"conteúdo={content_id}; duração={duration_sec}s")
     conn.commit()
     conn.close()
 
@@ -6113,6 +6173,7 @@ def delete_playlist_item(request: Request,
         )
     )
 
+    audit_event(conn, request, "playlist.item_delete", "playlist_item", str(item_id), "Item removido do rascunho")
     conn.commit()
     conn.close()
 
@@ -6191,6 +6252,7 @@ def move_playlist_item_up(request: Request,
             )
         )
 
+        audit_event(conn, request, "playlist.item_move", "playlist_item", str(item_id), "Subir")
         conn.commit()
 
     conn.close()
@@ -6270,6 +6332,7 @@ def move_playlist_item_down(request: Request,
             )
         )
 
+        audit_event(conn, request, "playlist.item_move", "playlist_item", str(item_id), "Descer")
         conn.commit()
 
     conn.close()
@@ -6308,6 +6371,7 @@ def update_playlist_duration(request: Request,
         )
     )
 
+    audit_event(conn, request, "playlist.item_duration", "playlist_item", str(item_id), f"duração={duration_sec}s")
     conn.commit()
     conn.close()
 
@@ -6370,6 +6434,7 @@ async def update_playlist_duration_api(
         """,
         (duration_sec, item_id)
     )
+    audit_event(conn, request, "playlist.item_duration", "playlist_item", str(item_id), f"duração={duration_sec}s")
     conn.commit()
     conn.close()
 
@@ -6511,6 +6576,7 @@ def publish_playlist_draft(request: Request, playlist_id: int):
         VALUES (?, ?, ?, ?, 'publish')
         """, (playlist_id, version, published_at, json.dumps(snapshot, ensure_ascii=False))
     )
+    audit_event(conn, request, "playlist.publish", "playlist", str(playlist_id), f"versão={version}; itens={len(snapshot.get('items', []))}")
     conn.commit(); conn.close()
     return RedirectResponse(f"/playlists?{urlencode({'message':f'Playlist publicada como v{version}.','kind':'success'})}#playlist-{playlist_id}", status_code=303)
 
@@ -6548,6 +6614,7 @@ def restore_playlist_version(request: Request, playlist_id: int, version: int):
             (playlist_id, content_id, position, max(1, min(3600, int(item.get("duration_sec") or 10))))
         )
         restored += 1
+    audit_event(conn, request, "playlist.restore", "playlist", str(playlist_id), f"versão restaurada={version}; itens={restored}")
     conn.commit(); conn.close()
     msg = f"Versão v{version} restaurada no rascunho ({restored} itens). Revise antes de publicar."
     return RedirectResponse(f"/playlists?{urlencode({'message':msg,'kind':'info'})}#playlist-{playlist_id}", status_code=303)
@@ -6618,6 +6685,7 @@ def assign_playlist_to_tv(request: Request,
         )
     )
 
+    audit_event(conn, request, "tv.assign_playlist", "tv", tv_id, f"playlist={playlist_id}")
     conn.commit()
     conn.close()
 
@@ -6764,6 +6832,7 @@ async def delete_playlist_items_bulk(
             )
         )
 
+    audit_event(conn, request, "playlist.items_delete_bulk", "playlist", str(playlist_id), "Itens removidos do rascunho")
     conn.commit()
     conn.close()
 
@@ -6872,6 +6941,7 @@ async def reorder_playlist(
             )
         )
 
+    audit_event(conn, request, "playlist.reorder", "playlist", str(playlist_id), "Rascunho reordenado")
     conn.commit()
     conn.close()
 
@@ -6954,6 +7024,7 @@ def delete_playlist(request: Request,
         (playlist_id,)
     )
 
+    audit_event(conn, request, "playlist.delete", "playlist", str(playlist_id), "Playlist excluída")
     conn.commit()
     conn.close()
 
@@ -7046,6 +7117,7 @@ def create_schedule(request: Request,
         "INSERT INTO schedules (tv_id, playlist_id, day_of_week, start_time, end_time, enabled, created_at) VALUES (?, ?, ?, ?, ?, 1, ?)",
         (tv_id, playlist_id, day_of_week, start_time, end_time, time.time())
     )
+    audit_event(conn, request, "schedule.create", "tv", tv_id, f"playlist={playlist_id}; dia={day_of_week}; {start_time}-{end_time}")
     conn.commit(); conn.close()
     return RedirectResponse("/schedules?" + urlencode({"message":"Agendamento criado.","kind":"success"}), status_code=303)
 
@@ -7065,6 +7137,7 @@ def toggle_schedule(request: Request, schedule_id: int):
         if any(schedules_overlap(row["day_of_week"], row["start_time"], row["end_time"], other["day_of_week"], other["start_time"], other["end_time"]) for other in existing):
             conn.close()
             return RedirectResponse("/schedules?" + urlencode({"message":"Não foi possível ativar: existe conflito com outra regra ativa.","kind":"error"}), status_code=303)
+    audit_event(conn, request, "schedule.toggle", "schedule", str(schedule_id), f"ativo={new_value}")
     conn.execute("UPDATE schedules SET enabled = ? WHERE id = ?", (new_value, schedule_id)); conn.commit(); conn.close()
     return RedirectResponse("/schedules?" + urlencode({"message":"Status do agendamento atualizado.","kind":"success"}), status_code=303)
 
@@ -7073,6 +7146,8 @@ def toggle_schedule(request: Request, schedule_id: int):
 def delete_schedule(request: Request, schedule_id: int):
     require_role(request, "operator")
     require_schedule_access(request, schedule_id)
-    conn = get_db(); conn.execute("DELETE FROM schedules WHERE id = ?", (schedule_id,)); conn.commit(); conn.close()
+    conn = get_db(); conn.execute("DELETE FROM schedules WHERE id = ?", (schedule_id,))
+    audit_event(conn, request, "schedule.delete", "schedule", str(schedule_id), "Agendamento excluído")
+    conn.commit(); conn.close()
     return RedirectResponse("/schedules?" + urlencode({"message":"Agendamento excluído.","kind":"success"}), status_code=303)
 

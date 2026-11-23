@@ -104,7 +104,7 @@ nunca são apagados.
 
 | Componente | Local no repositório | Instalado em | Executa como |
 |---|---|---|---|
-| Runtime do Player (derivado do 3.2.1-stable, Chromium) | `player/ab/release/` | `/opt/ds-player/releases/<v>/` (pacote `ab-1`) | usuário do Player |
+| Runtime do Player (derivado do 3.2.1-stable; navegador padrão Firefox ESR, Chromium como alternativa) | `player/ab/release/` | `/opt/ds-player/releases/<v>/` (pacote `ab-1`) | usuário do Player |
 | Updater | `player/ds_updater.py` + `player/ab/{engine,package,signature}.py` | `/usr/local/lib/ds-updater/` | root (unit de sistema) |
 | Formato de pacote `ab-1` | `player/ab/package.py` | idem | root / servidor |
 | Units | `player/ab/systemd/{user,system}/` | `/etc/systemd/{user,system}/` | — |

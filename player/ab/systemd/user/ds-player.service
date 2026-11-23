@@ -2,7 +2,7 @@
 # Instalada em /etc/systemd/user/ (root, 0644); habilitada com
 # `systemctl --global enable`; ConditionUser restringe ao usuário do Player.
 # Requer linger (loginctl enable-linger <usuário>) para subir no boot sem login:
-# o HTTP local funciona sem GUI/HDMI; o Chromium sobe quando houver sessão gráfica.
+# o HTTP local funciona sem GUI/HDMI; o navegador (Firefox ESR por padrão) sobe quando houver sessão gráfica.
 [Unit]
 Description=Digital Signage Player (A/B)
 ConditionUser=@PLAYER_USER@

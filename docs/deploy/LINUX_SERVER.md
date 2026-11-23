@@ -52,6 +52,35 @@ verifica a saúde, cria um backup e habilita os timers. Em caso de migração, n
 use `--start-new`; siga os passos de cópia/restore e preflight abaixo. A política
 UFW depende das sub-redes corporativas e continua uma etapa da infraestrutura.
 
+### Chave de releases e páginas web (obrigatório antes de usar o painel)
+
+Sem a chave pública local, o painel recusa **todo** upload de release
+(`REL_TRUST`); sem `DS_WEB_ALLOWED_ORIGINS`, nenhuma página web pode ser
+cadastrada. Nenhum dos dois é criado pelo `complete-install.sh`.
+
+1. Receba a chave **pública** do ambiente (homologação ou produção, nunca a
+   mesma) e o fingerprint SHA-256 por canal confiável, separado do arquivo.
+2. Confira e instale:
+
+```bash
+openssl pkey -pubin -in release-public.pem -outform DER | sha256sum
+```
+
+```bash
+sudo install -o root -g root -m 0644 release-public.pem /etc/digital-signage/player-release-public.pem
+```
+
+3. Em `/etc/digital-signage/server.env` (root:root 0600), confira
+   `DS_RELEASE_TRUST_KEY=/etc/digital-signage/player-release-public.pem`,
+   `DS_ENVIRONMENT` (`production`; releases candidatas no canal `pilot`) e
+   preencha `DS_WEB_ALLOWED_ORIGINS` com as origens dos dashboards, por exemplo
+   `DS_WEB_ALLOWED_ORIGINS=http://10.4.250.83:82`.
+4. `sudo systemctl restart digital-signage.service` e confira `/health`.
+
+A chave privada correspondente nunca fica no servidor, no Player ou no
+repositório. A troca de chave exige nova assinatura das releases e a
+reinstalação administrativa da chave nos Players (`/etc/ds-player/trust/`).
+
 ## Layout e responsabilidades
 
 | Local | Conteúdo / permissão |
@@ -131,6 +160,9 @@ falhas repetidas. O procedimento de atualização/restore consulta saúde local 
 | DS_COOKIE_SECURE | 0 para HTTP interno |
 | DS_REQUIRE_DEVICE_TOKEN | `1` após provisionar todos os Players |
 | DS_ALLOW_LEGACY_PUBLIC_MEDIA | Transição emergencial; manter `0` na homologação segura |
+| DS_RELEASE_TRUST_KEY | Chave pública **local** que valida todo pacote do Player (upload, aprovação, download). Padrão `/etc/digital-signage/player-release-public.pem`, `root:root 0644`. Sem ela nenhuma release é aceita (`REL_TRUST`). Homologação e produção usam chaves **diferentes**; confira o fingerprint SHA-256 por canal confiável |
+| DS_ENVIRONMENT | `production` (padrão) ou `lab`. `lab` só aceita o canal `lab`; `production` aceita `pilot` (versões candidatas, ex. `3.4.0-ab.N`) e `production`/`stable` (somente versão final) |
+| DS_WEB_ALLOWED_ORIGINS | Origens permitidas para páginas web das playlists, separadas por vírgula (`scheme://host[:porta]`). Vazio: nenhuma página web pode ser cadastrada. URL sem imagem de contingência só chega a Telas cujo Player declara a capacidade `web_direct` |
 | DS_UPLOAD_TEMP_DIR | Temporários; `/var/lib/digital-signage/upload-tmp` |
 | DS_MAX_IMAGE_MB / DS_MAX_VIDEO_MB | Limites por imagem/vídeo; 25/1024 MiB |
 | DS_MAX_RELEASE_MB | Limite de release ZIP; 512 MiB |
