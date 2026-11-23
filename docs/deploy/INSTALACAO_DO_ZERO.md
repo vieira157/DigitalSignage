@@ -16,18 +16,44 @@ máquina limpa. Não use em produção antes da aprovação da homologação.
 | `SHA256SUMS` | conferência de todos os arquivos do kit |
 | `digital-signage-<servidor>-<commit>.bundle` | código para o **servidor** (`git clone`; o backup e a atualização leem o commit) |
 | `digital-signage-<servidor>-<commit>.tar.gz` | mesmo commit, sem Git, para o **Player** |
-| `pacotes/digital-signage-player-<versão>.zip` + `.sig` + `.sha256` | release A/B do Player, assinada |
-| `chave/release-public.pem` | chave **pública** de releases do ambiente |
+| `pacotes/digital-signage-player-<versão>.zip` + `.sha256` | release A/B do Player |
+| `pacotes/digital-signage-player-<versão>.zip.sig` | assinatura RSA/SHA-256 do pacote (**somente no kit final assinado**) |
+| `chave/release-public.pem` | chave **pública** de releases do ambiente (somente no kit final) |
 
 O **fingerprint** da chave pública **não** está no kit: ele é enviado por outro
 canal (mensagem, ticket, telefone) e digitado na instalação. A chave **privada**
-nunca vai para o kit, o servidor ou o Player.
+nunca vai para o kit, o servidor ou o Player. Como assinar e o que pode ser
+distribuído: [`ASSINATURA_DO_PLAYER.md`](ASSINATURA_DO_PLAYER.md).
 
-Copie o kit para a máquina (ex.: `scp -r kit usuario@IP:/tmp/ds-kit`) e confira:
+Um kit **preliminar** (`"signed": false` no `KIT.json`) serve apenas para
+conferência: sem `.sig` e sem chave pública, o instalador do Player recusa a
+instalação e o painel recusa o cadastro da release.
+
+### Cópia segura para a máquina
+
+O instalador do Player roda como root e copia para `/usr/local/lib` código que
+executará como root; ele também confere a assinatura do pacote antes de pedir
+o código de provisionamento e só depois extrai o pacote. Por isso o kit deve
+ficar num diretório que **somente root** pode alterar, do início ao fim da
+instalação. Nunca execute a partir de uma pasta do usuário do Player ou de
+`/tmp` copiada por outro usuário.
+
+Transfira o kit (ex.: `scp -r kit usuario@IP:ds-kit-transferencia`) e, como root:
 
 ```bash
-cd /tmp/ds-kit && sha256sum -c SHA256SUMS && cat KIT.json
+install -d -o root -g root -m 0700 /root/ds-kit && cp -R ~usuario/ds-kit-transferencia/. /root/ds-kit/ && chown -R root:root /root/ds-kit && chmod -R go-w /root/ds-kit
 ```
+
+Confira **a cópia de root** (não a de transferência):
+
+```bash
+cd /root/ds-kit && sha256sum SHA256SUMS && sha256sum -c SHA256SUMS && cat KIT.json
+```
+
+O SHA-256 do próprio `SHA256SUMS` (primeira linha) deve ser igual ao recebido
+**por outro canal**, junto com o fingerprint da chave. Só o pacote do Player é
+assinado; o bundle e o `.tar.gz` (código do servidor, do instalador e do
+updater) são protegidos por esse valor conferido fora do kit.
 
 ```bash
 openssl pkey -pubin -in chave/release-public.pem -outform DER | sha256sum
@@ -39,6 +65,24 @@ openssl dgst -sha256 -verify chave/release-public.pem -signature pacotes/digital
 
 Esperado: todas as linhas `OK`, o fingerprint igual ao recebido por fora e
 `Verified OK`. Qualquer divergência: **pare**.
+
+### Dependências externas
+
+O kit leva o código, o pacote do Player e a chave pública. A instalação
+**não é offline**: ainda depende de:
+
+| Tipo | Servidor | Player |
+|---|---|---|
+| Pacotes apt (repositório Debian/Ubuntu ou espelho interno) | `python3 python3-venv git curl sqlite3 ffmpeg nginx` | `python3 firefox-esr openssl` |
+| Pacotes pip (PyPI por HTTPS, ou espelho/proxy corporativo) | `requirements.txt` + `requirements-constraints.txt`: versões fixadas, **sem hash**; rodas para a arquitetura do servidor | nenhum |
+| Downloads do servidor Digital Signage | — | `/health` e `/api/player/provision` na instalação; playlists, mídias e releases depois |
+| DNS / rede | nome `<SERVIDOR>` resolvido por navegadores e Players; HTTP TCP 80 até o Nginx | acesso a `http://<SERVIDOR>` |
+| Certificados | nenhum no transporte HTTP interno (sem TLS) | nenhum |
+| Infraestrutura corporativa | proxy para apt/PyPI, se houver; cofre para a senha inicial | login automático; política de rede cabeada |
+| Atualização futura do servidor | `origin` HTTPS no GitHub e PyPI (`update-server.sh` também instala `requirements-dev.txt` para validar o candidato) | — |
+
+O código-fonte do servidor e do Player **não** é baixado da Internet: vem do
+bundle e do `.tar.gz` do kit.
 
 ---
 
@@ -61,11 +105,11 @@ durante a instalação.
 ### 1.2 Código no caminho canônico, pertencente a root
 
 ```bash
-git clone -b "$(python3 -c 'import json;print(json.load(open("/tmp/ds-kit/KIT.json"))["branch"])')" /tmp/ds-kit/digital-signage-*.bundle /opt/digital-signage/app
+git clone -b "$(python3 -c 'import json;print(json.load(open("/root/ds-kit/KIT.json"))["branch"])')" /root/ds-kit/digital-signage-*.bundle /opt/digital-signage/app
 ```
 
 ```bash
-cd /opt/digital-signage/app && git rev-parse HEAD && python3 -c 'import json;print(json.load(open("/tmp/ds-kit/KIT.json"))["commit"])'
+cd /opt/digital-signage/app && git rev-parse HEAD && python3 -c 'import json;print(json.load(open("/root/ds-kit/KIT.json"))["commit"])'
 ```
 
 Os dois valores devem ser iguais. Depois:
@@ -94,7 +138,7 @@ senha inicial do `admin`: guarde-a no cofre corporativo.
 ### 1.4 Chave de releases e páginas web
 
 ```bash
-install -o root -g root -m 0644 /tmp/ds-kit/chave/release-public.pem /etc/digital-signage/player-release-public.pem
+install -o root -g root -m 0644 /root/ds-kit/chave/release-public.pem /etc/digital-signage/player-release-public.pem
 ```
 
 Edite `/etc/digital-signage/server.env` (`nano /etc/digital-signage/server.env`):
@@ -131,7 +175,8 @@ No painel, **Versões do Player**:
 
 1. Envie `pacotes/digital-signage-player-<versão>.zip` e o `.zip.sig`; versão
    igual à do `KIT.json`; canal **pilot** para versão candidata
-   (`3.4.0-ab.N`) ou **production** para versão final.
+   (`3.4.0-ab.N`) ou **production** para versão final. Num servidor de
+   homologação com `DS_ENVIRONMENT=lab`, o único canal aceito é **lab**.
 2. **Aprovar candidata** e **Definir como recomendada**.
 
 Um par ZIP/SIG errado é recusado (`REL_SIGNATURE`): não contorne, gere o kit de novo.
@@ -158,7 +203,7 @@ Requisitos verificados pelo instalador: Python ≥ 3.11, systemd ≥ 248, OpenSS
 ### 2.2 Código do kit
 
 ```bash
-mkdir -p /tmp/ds-src && tar -xzf /tmp/ds-kit/digital-signage-*.tar.gz -C /tmp/ds-src && ls /tmp/ds-src
+install -d -o root -g root -m 0700 /root/ds-src && tar -xzf /root/ds-kit/digital-signage-*.tar.gz -C /root/ds-src && ls /root/ds-src
 ```
 
 ### 2.3 Cadastro da TV no painel
@@ -170,7 +215,7 @@ mkdir -p /tmp/ds-src && tar -xzf /tmp/ds-kit/digital-signage-*.tar.gz -C /tmp/ds
 ### 2.4 Instalação (como root, na raiz do código extraído)
 
 ```bash
-cd /tmp/ds-src/digital-signage-* && bash ./bootstrap/install_player.sh --server http://<SERVIDOR> --tv-id <TV_ID> --player-user <USUARIO> --package /tmp/ds-kit/pacotes/digital-signage-player-<VERSAO>.zip --signature /tmp/ds-kit/pacotes/digital-signage-player-<VERSAO>.zip.sig --release-public-key /tmp/ds-kit/chave/release-public.pem --release-key-fingerprint <FINGERPRINT_RECEBIDO_POR_FORA> --http
+cd /root/ds-src/digital-signage-* && bash ./bootstrap/install_player.sh --server http://<SERVIDOR> --tv-id <TV_ID> --player-user <USUARIO> --package /root/ds-kit/pacotes/digital-signage-player-<VERSAO>.zip --signature /root/ds-kit/pacotes/digital-signage-player-<VERSAO>.zip.sig --release-public-key /root/ds-kit/chave/release-public.pem --release-key-fingerprint <FINGERPRINT_RECEBIDO_POR_FORA> --http
 ```
 
 O instalador confere o fingerprint e a assinatura **antes** de gravar qualquer
@@ -198,6 +243,9 @@ voltar sozinho após o login automático.
 ---
 
 ## Parte 3 — Checklist de aceite da instalação
+
+Checklist completo de homologação (servidor, Player, segurança e testes que só
+rodam em Linux): [`CHECKLIST_HOMOLOGACAO_AB.md`](CHECKLIST_HOMOLOGACAO_AB.md).
 
 | Item | Como confirmar |
 |---|---|
@@ -232,3 +280,7 @@ roteiro de homologação do projeto (documento interno, fora do kit).
 - Usar a chave de homologação em produção.
 - Editar o SQLite, os releases ou `/opt/ds-player` manualmente.
 - Desativar a verificação de assinatura ou usar `--lab-http` em produção.
+- Executar o instalador a partir de um diretório que outro usuário possa
+  alterar (pasta do usuário do Player, `/tmp`, pendrive montado para todos).
+- Instalar um kit cujo `SHA256SUMS` ou fingerprint não tenha sido conferido
+  com o valor recebido por outro canal.
