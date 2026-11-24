@@ -40,7 +40,7 @@ O que ela **não** protege: o código do servidor, do instalador e do updater
 |---|---|---|
 | Privada de **homologação** | assina pacotes do LAB (canal `lab`) | somente com o responsável pela homologação, fora do repositório |
 | Privada de **produção** | assina pacotes `pilot`/`production` | cofre corporativo; acesso restrito e registrado |
-| Pública de cada ambiente | servidor (`/etc/digital-signage/player-release-public.pem`) e Players (`/etc/ds-player/trust/release-public.pem`) do mesmo ambiente | pode ser distribuída |
+| Pública de cada ambiente | servidor (`/etc/digital-signage-trust/player-release-public.pem`) e Players (`/etc/ds-player/trust/release-public.pem`) do mesmo ambiente | pode ser distribuída |
 
 - Nunca use a mesma chave privada nos dois ambientes; nunca instale a chave
   pública de homologação num servidor ou Player de produção.

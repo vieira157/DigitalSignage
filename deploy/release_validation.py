@@ -35,7 +35,7 @@ def validate(package, signature, version, channel, environment, server_version, 
         raise ValueError("REL_CHANNEL: canal desconhecido")
     if (environment == "lab") != (channel == "lab"):
         raise ValueError("REL_CHANNEL: chave/ambiente LAB não autoriza canal de produção e vice-versa")
-    key = Path(os.environ.get("DS_RELEASE_TRUST_KEY", "/etc/digital-signage/player-release-public.pem"))
+    key = Path(os.environ.get("DS_RELEASE_TRUST_KEY", "/etc/digital-signage-trust/player-release-public.pem"))
     if not key.is_absolute() or not key.is_file():
         raise ValueError("REL_TRUST: configure uma chave pública local confiável no servidor")
     if not Path(signature).is_file() or not 1 <= Path(signature).stat().st_size <= 16384:

@@ -67,11 +67,11 @@ openssl pkey -pubin -in release-public.pem -outform DER | sha256sum
 ```
 
 ```bash
-sudo install -o root -g root -m 0644 release-public.pem /etc/digital-signage/player-release-public.pem
+sudo install -o root -g root -m 0644 release-public.pem /etc/digital-signage-trust/player-release-public.pem
 ```
 
 3. Em `/etc/digital-signage/server.env` (root:root 0600), confira
-   `DS_RELEASE_TRUST_KEY=/etc/digital-signage/player-release-public.pem`,
+   `DS_RELEASE_TRUST_KEY=/etc/digital-signage-trust/player-release-public.pem`,
    `DS_ENVIRONMENT` (`production`; releases candidatas no canal `pilot`) e
    preencha `DS_WEB_ALLOWED_ORIGINS` com as origens dos dashboards, por exemplo
    `DS_WEB_ALLOWED_ORIGINS=http://192.0.2.10:8000`.
@@ -80,6 +80,20 @@ sudo install -o root -g root -m 0644 release-public.pem /etc/digital-signage/pla
 A chave privada correspondente nunca fica no servidor, no Player ou no
 repositório. A troca de chave exige nova assinatura das releases e a
 reinstalação administrativa da chave nos Players (`/etc/ds-player/trust/`).
+
+**Onde fica a chave.** Em `/etc/digital-signage-trust/` (root:root 0755, criado
+pelo `complete-install.sh`), **nunca** dentro de `/etc/digital-signage`: esse
+diretório é 0700 (somente root) e o serviço, que roda como `digital-signage`,
+não conseguiria ler a chave — todo upload seria recusado com
+`REL_VALIDATION: PermissionError`. O preflight confere que o serviço lê a chave
+configurada ("chave de releases legível pelo serviço") e só avisa quando ela
+ainda não foi instalada.
+
+**Instalações existentes.** Um `server.env` que já define `DS_RELEASE_TRUST_KEY`
+mantém o próprio caminho; rode o preflight depois da atualização: se ele
+reprovar a leitura da chave, mova a chave para `/etc/digital-signage-trust/` e
+ajuste a variável. Sem a variável, o padrão passa a ser
+`/etc/digital-signage-trust/player-release-public.pem`.
 
 ## Layout e responsabilidades
 
@@ -160,7 +174,7 @@ falhas repetidas. O procedimento de atualização/restore consulta saúde local 
 | DS_COOKIE_SECURE | 0 para HTTP interno |
 | DS_REQUIRE_DEVICE_TOKEN | `1` após provisionar todos os Players |
 | DS_ALLOW_LEGACY_PUBLIC_MEDIA | Transição emergencial; manter `0` na homologação segura |
-| DS_RELEASE_TRUST_KEY | Chave pública **local** que valida todo pacote do Player (upload, aprovação, download). Padrão `/etc/digital-signage/player-release-public.pem`, `root:root 0644`. Sem ela nenhuma release é aceita (`REL_TRUST`). Homologação e produção usam chaves **diferentes**; confira o fingerprint SHA-256 por canal confiável |
+| DS_RELEASE_TRUST_KEY | Chave pública **local** que valida todo pacote do Player (upload, aprovação, download). Padrão `/etc/digital-signage-trust/player-release-public.pem`, `root:root 0644`. Sem ela nenhuma release é aceita (`REL_TRUST`). Homologação e produção usam chaves **diferentes**; confira o fingerprint SHA-256 por canal confiável |
 | DS_ENVIRONMENT | `production` (padrão) ou `lab`. `lab` só aceita o canal `lab`; `production` aceita `pilot` (versões candidatas, ex. `3.4.0-ab.N`) e `production`/`stable` (somente versão final) |
 | DS_WEB_ALLOWED_ORIGINS | Origens permitidas para páginas web das playlists, separadas por vírgula (`scheme://host[:porta]`). Vazio: nenhuma página web pode ser cadastrada. URL sem imagem de contingência só chega a Telas cujo Player declara a capacidade `web_direct` |
 | DS_UPLOAD_TEMP_DIR | Temporários; `/var/lib/digital-signage/upload-tmp` |

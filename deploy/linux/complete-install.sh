@@ -62,6 +62,9 @@ case "${1:-}" in
     fi
 
     install -d -o root -g root -m 0700 /etc/digital-signage
+    # Release trust key lives outside the 0700 configuration directory: the
+    # service (user digital-signage) must read it; server.env stays root-only.
+    install -d -o root -g root -m 0755 /etc/digital-signage-trust
     TRANSPORT_ARGS=(--transport "$TRANSPORT" --host "$PUBLIC_HOST")
     if [[ ! -e "$ENV_FILE" ]]; then
       install -o root -g root -m 0600 deploy/linux/digital-signage.env.example "$ENV_FILE"

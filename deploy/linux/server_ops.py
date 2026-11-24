@@ -29,6 +29,8 @@ VENV = Path("/opt/digital-signage/venv")
 DATA = Path("/var/lib/digital-signage")
 ENV = Path("/etc/digital-signage/server.env")
 BACKUPS = Path("/var/backups/digital-signage")
+# Outside /etc/digital-signage (0700, root-only): the service must read the key.
+DEFAULT_RELEASE_TRUST_KEY = Path("/etc/digital-signage-trust/player-release-public.pem")
 SERVICE = "digital-signage.service"
 # Backward-compatible default only for health probes without a readable server.env.
 DEFAULT_PUBLIC_BASE = "http://signage.amb.local"
@@ -645,6 +647,24 @@ def preflight(mode):
         check=False).returncode != 0))
     check("código legível pelo serviço", lambda: run("runuser", "-u", "digital-signage", "--",
         "/usr/bin/test", "-r", APP / "app.py"))
+    # The release trust key must be readable by the service (it verifies every
+    # uploaded package); a key inside the root-only /etc/digital-signage is not.
+    # Absent key is only a warning: fresh installs provision it after this point.
+    try:
+        configured_key = validate_env().get("DS_RELEASE_TRUST_KEY", "").strip()
+    except Exception:
+        configured_key = ""
+    release_key = Path(configured_key) if configured_key else DEFAULT_RELEASE_TRUST_KEY
+    try:
+        key_present = release_key.exists()
+    except OSError:
+        key_present = True          # cannot even look: run the check and let it fail visibly
+    if key_present:
+        check("chave de releases legível pelo serviço", lambda: run(
+            "runuser", "-u", "digital-signage", "--", "/usr/bin/test", "-r", release_key,
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL))
+    else:
+        print(f"AVISO: chave de releases ausente ({release_key}): uploads de release serão recusados (REL_TRUST)")
     check("Python >= 3.11", lambda: run(VENV / "bin/python", "-c", "import sys; assert sys.version_info >= (3,11)"))
     check("dependências Python", lambda: run(VENV / "bin/python", "-c",
         "import fastapi,uvicorn,jinja2,python_multipart; from zoneinfo import ZoneInfo; ZoneInfo('America/Sao_Paulo')"))

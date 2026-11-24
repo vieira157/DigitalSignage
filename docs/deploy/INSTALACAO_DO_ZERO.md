@@ -142,13 +142,16 @@ senha inicial do `admin`: guarde-a no cofre corporativo.
 ### 1.4 Chave de releases e páginas web
 
 ```bash
-install -o root -g root -m 0644 /root/ds-kit/chave/release-public.pem /etc/digital-signage/player-release-public.pem
+install -o root -g root -m 0644 /root/ds-kit/chave/release-public.pem /etc/digital-signage-trust/player-release-public.pem && runuser -u digital-signage -- test -r /etc/digital-signage-trust/player-release-public.pem && echo "serviço lê a chave"
 ```
+
+A chave fica em `/etc/digital-signage-trust/` (criado pelo `complete-install.sh`),
+**não** em `/etc/digital-signage`, que é 0700 e o serviço não consegue ler.
 
 Edite `/etc/digital-signage/server.env` (`nano /etc/digital-signage/server.env`):
 
-- `DS_RELEASE_TRUST_KEY=/etc/digital-signage/player-release-public.pem` (já vem no exemplo);
-- `DS_ENVIRONMENT=production` (releases candidatas no canal `pilot`; finais no `production`);
+- `DS_RELEASE_TRUST_KEY=/etc/digital-signage-trust/player-release-public.pem` (já vem no exemplo);
+- `DS_ENVIRONMENT=production` (releases candidatas no canal `pilot`; finais no `production`); num servidor de **homologação** com a chave de homologação, `DS_ENVIRONMENT=lab` (canal `lab`);
 - `DS_WEB_ALLOWED_ORIGINS=` com as origens dos dashboards, ex.: `http://192.0.2.10:8000`;
 - `DS_REQUIRE_DEVICE_TOKEN=1` (já vem no exemplo).
 
@@ -269,6 +272,7 @@ roteiro de homologação do projeto (documento interno, fora do kit).
 | Sintoma | Causa provável | Ação |
 |---|---|---|
 | `REL_TRUST` ao enviar release | chave pública ausente ou `DS_RELEASE_TRUST_KEY` errado | 1.4 |
+| `REL_VALIDATION: pacote recusado` (auditoria: `PermissionError`) | o serviço não lê a chave (ex.: chave dentro de `/etc/digital-signage`, que é 0700) | mover para `/etc/digital-signage-trust/` e ajustar `DS_RELEASE_TRUST_KEY` (1.4) |
 | `REL_SIGNATURE` | ZIP e SIG de origens diferentes | conferir 0; nunca forçar |
 | `REL_CHANNEL` | canal incompatível com `DS_ENVIRONMENT` | candidata → `pilot`; final → `production` |
 | Página web não pode ser cadastrada | `DS_WEB_ALLOWED_ORIGINS` vazio ou sem a origem | 1.4 |

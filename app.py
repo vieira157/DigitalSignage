@@ -1714,7 +1714,7 @@ def _selftest_checks(request: Request, payload: bytes) -> dict:
         finally:
             probe.unlink(missing_ok=True)
     # Release trust is provisioned in T3; report without failing the install.
-    key = Path(os.environ.get("DS_RELEASE_TRUST_KEY", "/etc/digital-signage/player-release-public.pem"))
+    key = Path(os.environ.get("DS_RELEASE_TRUST_KEY", "/etc/digital-signage-trust/player-release-public.pem"))
     try:
         checks["release_trust_key"] = "ok" if key.is_absolute() and key.is_file() and key.read_bytes() else "missing_t3"
     except OSError:

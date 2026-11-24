@@ -31,7 +31,7 @@ fingerprint DER da chave: ______  data: ______  responsável: ______
 | S4 | Código pertence a root, sem escrita para grupo/outros; `origin` HTTPS | `stat`, `git remote -v` | PENDENTE |
 | S5 | `complete-install.sh --start-new --transport http --host <SERVIDOR>` concluído | saída do script; senha inicial no cofre | PENDENTE |
 | S6 | Dependências pip instaladas (PyPI ou espelho) | log do venv | PENDENTE |
-| S7 | Chave pública em `/etc/digital-signage/player-release-public.pem` (root 0644) e `server.env` (root 0600) com `DS_RELEASE_TRUST_KEY`, `DS_ENVIRONMENT`, `DS_WEB_ALLOWED_ORIGINS`, `DS_REQUIRE_DEVICE_TOKEN=1` | `stat`; conteúdo revisado sem expor segredos | PENDENTE |
+| S7 | Chave pública em `/etc/digital-signage-trust/player-release-public.pem` (root 0644) e `server.env` (root 0600) com `DS_RELEASE_TRUST_KEY`, `DS_ENVIRONMENT`, `DS_WEB_ALLOWED_ORIGINS`, `DS_REQUIRE_DEVICE_TOKEN=1` | `stat`; conteúdo revisado sem expor segredos | PENDENTE |
 | S8 | Serviço e Nginx ativos | `systemctl is-active digital-signage nginx` | PENDENTE |
 | S9 | Health local e pelo nome | `"status":"ok"`, `app_version` do kit, `"transport":"http"` | PENDENTE |
 | S10 | Painel acessível; login admin; troca da senha inicial | observação | PENDENTE |
