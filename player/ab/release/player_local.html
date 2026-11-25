@@ -283,7 +283,13 @@
         image.decoding = "async";
         image.draggable = false;
 
-        image.onload = () => {
+        image.onload = async () => {
+            // Decodifica antes de ocupar a tela: o item anterior fica
+            // visível até a imagem estar pronta para pintar (sem quadro preto).
+            if (typeof image.decode === "function") {
+                try { await image.decode(); } catch (_) {}
+            }
+
             if (token !== renderToken) {
                 destroyNode(image);
                 return;
@@ -528,12 +534,24 @@
     // /web-probe confirmar que o site pode ser embutido; até lá, mostra a
     // imagem de fallback do conteúdo.
     function renderWeb(content, durationSec, token) {
-        // The page itself is the content. Nothing is painted while it loads
-        // (neutral stage, previous item already removed); the optional
-        // fallback image is shown only after a failure, never during normal
-        // playback.
+        // The page itself is the content. It loads hidden while the previous
+        // item stays on screen and takes the screen only when loaded (no black
+        // gap); the optional fallback image is shown only after a failure,
+        // never during normal playback.
         const container = document.createElement("div");
-        swapNode(container);
+        container.classList.add("media");
+        container.style.visibility = "hidden";
+        stage.insertBefore(container, messageEl);
+        let revealed = false;
+        const reveal = () => {
+            if (revealed) return;
+            revealed = true;
+            container.style.visibility = "visible";
+            const oldNode = currentNode;
+            currentNode = container;
+            if (oldNode && oldNode !== container) destroyNode(oldNode);
+            hideMessage();
+        };
         scheduleNext(durationSec);
         const loadSeconds = Math.max(1, Math.min(60, Number(content.web_timeout) || 10));
         const durationMs = Math.max(1, Number(durationSec) || IMAGE_DEFAULT_SECONDS) * 1000;
@@ -558,6 +576,7 @@
             renderState = reason;
             reportPlayback(true);
             if (content.url) {
+                reveal();
                 // Optional fallback configured for this item: shown for the
                 // rest of the scheduled duration.
                 const fallback = new Image();
@@ -577,6 +596,7 @@
             }
             // Single web item: neutral message; the scheduled duration is the
             // retry interval (no fast error loop).
+            reveal();
             showMessage("Página indisponível no momento.");
         };
         // The local probe has its own timeout (web_timeout); this bounds a stuck request.
@@ -588,6 +608,7 @@
             if (!active()) return;
             clearTimeout(timeout);
             frame.style.visibility = "visible";
+            reveal();
             renderState = "web_display_started";
             reportPlayback(true);
         };
@@ -600,6 +621,11 @@
             clearTimeout(probeTimeout);
             frame.onload = frame.onerror = null;
             document.removeEventListener("securitypolicyviolation", blocked);
+            if (revealed) {
+                // On screen: stays until the next item is ready (swapNode
+                // destroys it), so the change is never a black gap.
+                return;
+            }
             frame.remove();
             container.remove();
         };

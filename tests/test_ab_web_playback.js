@@ -153,7 +153,9 @@ const delays = t => [...t.values()].map(x => x.delay).sort((a, b) => a - b);
     assert.deepEqual(delays(p.timers), [4000], 'sem loop rápido de erro');
     p.probe.mode = 'accessible'; p.fire(4000); await flush();
     assert.ok(p.frames()[0], 'nova tentativa ao fim da duração');
-    assert.equal(p.message.style.display, 'none');
+    assert.equal(p.message.style.display, 'flex', 'mensagem segue na tela enquanto a nova tentativa carrega');
+    p.frames()[0].onload();
+    assert.equal(p.message.style.display, 'none', 'mensagem some quando a página carrega');
   }
 
   // 7. Optional fallback (existing playlists): never shown before or during normal playback,
@@ -172,15 +174,68 @@ const delays = t => [...t.values()].map(x => x.delay).sort((a, b) => a - b);
     assert.deepEqual(delays(p.timers), [4000], 'com contingência, a duração configurada é mantida');
   }
 
-  // 8. Previous item never stays on screen behind a loading page.
+  // 8. No black gap (Raspberry Pi, 24/11/2026): the previous item stays on screen while the
+  //    page loads hidden, and leaves only when the page is shown; it never stays behind it.
   {
     const p = boot();
     p.context.lab.set({playlist: [image, web()]}); await flush();
     assert.equal(p.imgs().length, 1, 'imagem do item anterior em exibição');
     p.fire(5000); await flush();                       // imagem -> URL
     assert.equal(p.context.lab.index(), 1);
-    assert.equal(p.imgs().length, 0, 'imagem anterior removida antes da página carregar');
-    assert.ok(p.frames()[0], 'iframe da URL criado');
+    const frame = p.frames()[0];
+    assert.ok(frame, 'iframe da URL criado');
+    assert.equal(p.imgs().length, 1, 'imagem anterior segue na tela enquanto a página carrega');
+    assert.equal(frame.parent.style.visibility, 'hidden', 'página carrega oculta');
+    frame.onload();
+    assert.equal(frame.parent.style.visibility, 'visible');
+    assert.equal(p.imgs().length, 0, 'imagem anterior removida quando a página aparece');
+  }
+
+  // 8b. Page -> image and page -> video: the page stays until the next item is ready.
+  {
+    const p = boot();
+    p.context.lab.set({playlist: [web(), video, web(), image]}); await flush();
+    p.frames()[0].onload();
+    p.fire(4000); await flush();                       // URL -> vídeo
+    assert.equal(p.frames().length, 1, 'página segue na tela até o vídeo ter dados');
+    p.lastVideo().dispatch('loadeddata'); await flush();
+    assert.equal(p.frames().length, 0, 'página sai quando o vídeo entra');
+    assert.equal(p.stage.querySelectorAll('video').length, 1);
+    p.lastVideo().dispatch('ended'); await flush();    // vídeo -> URL
+    assert.equal(p.stage.querySelectorAll('video').length, 1, 'último quadro do vídeo segue enquanto a página carrega');
+    p.frames()[0].onload();
+    assert.equal(p.stage.querySelectorAll('video').length, 0, 'vídeo sai quando a página aparece');
+    p.fire(4000); await flush();                       // URL -> imagem (carregada e decodificada)
+    assert.equal(p.frames().length, 0); assert.equal(p.imgs().length, 1);
+    assert.equal(p.listeners.has('securitypolicyviolation'), false, 'listener da página removido');
+  }
+
+  // 8d. Video -> image: the image takes the screen only after decode(), never as a black frame.
+  {
+    const p = boot();
+    let decoded;
+    p.context.Image.prototype.decode = () => new Promise(resolve => { decoded = resolve; });
+    p.context.lab.set({playlist: [video, image]}); await flush();
+    p.lastVideo().dispatch('loadeddata'); await flush();
+    p.lastVideo().dispatch('ended'); await flush();    // vídeo -> imagem
+    assert.equal(p.imgs().length, 0, 'imagem ainda decodificando fora da tela');
+    assert.equal(p.stage.querySelectorAll('video').length, 1, 'último quadro do vídeo segue na tela');
+    decoded(); await flush();
+    assert.equal(p.imgs().length, 1); assert.equal(p.stage.querySelectorAll('video').length, 0);
+    assert.equal(p.context.lab.status(), 'visible');
+  }
+
+  // 8c. Failure without fallback in a playlist: the previous item stays until the early advance.
+  {
+    const p = boot();
+    p.context.lab.set({playlist: [image, web()]}); await flush();
+    p.probe.mode = 'unavailable';
+    p.fire(5000); await flush();                       // imagem -> URL indisponível
+    assert.equal(p.context.lab.status(), 'web_unavailable');
+    assert.equal(p.imgs().length, 1, 'sem tela preta: item anterior até o avanço antecipado');
+    assert.equal(p.message.style.display, 'none');
+    p.fire(2000); await flush();
+    assert.equal(p.context.lab.index(), 0); assert.equal(p.imgs().length, 1);
   }
 
   // 9. iframe error event: same no-fallback handling as other failures.
@@ -219,5 +274,5 @@ const delays = t => [...t.values()].map(x => x.delay).sort((a, b) => a - b);
     assert.equal(p.imgs().length, 0);
   }
 
-  console.log('PASS A/B web playback: no fallback during playback, duration advance, timeout/unavailable/blocked/error, single item, optional fallback, mixed web/image/video, no stale item, playlist change cleanup, retry recovery');
+  console.log('PASS A/B web playback: no fallback during playback, duration advance, timeout/unavailable/blocked/error, single item, optional fallback, mixed web/image/video, no black gap between items, playlist change cleanup, retry recovery');
 })().catch(error => { console.error(error); process.exitCode = 1; });

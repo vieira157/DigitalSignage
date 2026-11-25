@@ -29,7 +29,7 @@ from pathlib import Path
 # sem atualização pelo usuário (o updater root trata update_player/reboot).
 # ============================================================
 
-PLAYER_VERSION = "3.4.0-ab.4"
+PLAYER_VERSION = "3.4.0-ab.5"
 
 # Capacidades declaradas ao servidor (heartbeat, /health e manifest do pacote,
 # gravado pelo builder a partir desta constante). O servidor decide por
@@ -603,6 +603,18 @@ def web_probe(url: str, timeout: float, allowed: set[str]) -> dict:
 
 
 served_web_origins: set[str] = set()
+# Origens que o navegador iniciado por último vai receber na CSP ao carregar a
+# página. Sem isso, um Firefox lento para abrir (Raspberry Pi: > 10 s) era
+# reiniciado a cada sincronização antes de pedir a página: ciclo sem fim.
+browser_started_web_origins: set[str] = set()
+
+
+def remember_browser_web_origins() -> None:
+    """Registra as origens da playlist atual para o navegador prestes a iniciar."""
+    with state_lock:
+        state = json.loads(json.dumps(current_state)) if current_state else {}
+    browser_started_web_origins.clear()
+    browser_started_web_origins.update(allowed_web_origins(state))
 
 
 def rewrite_urls_to_local(data: dict) -> dict:
@@ -880,7 +892,8 @@ def sync_once() -> bool:
 
         # A página carregada só pode embutir as origens da sua própria CSP:
         # um site novo na playlist exige recarregar o navegador.
-        new_origins = allowed_web_origins(local_state) - served_web_origins
+        new_origins = (allowed_web_origins(local_state) - served_web_origins
+                       - browser_started_web_origins)
         if new_origins and browser_running():
             restart_browser("nova origem web: " + ", ".join(sorted(new_origins)))
 
@@ -1247,6 +1260,8 @@ def restart_browser(reason: str) -> None:
 
     time.sleep(2)
 
+    remember_browser_web_origins()
+
     start_chromium(
         f"watchdog: {reason}"
     )
@@ -1277,6 +1292,7 @@ def ensure_chromium() -> None:
         return
 
     if not browser_running():
+        remember_browser_web_origins()
         start_chromium("processo ausente")
         return
 

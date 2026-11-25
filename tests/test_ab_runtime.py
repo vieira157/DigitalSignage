@@ -422,6 +422,31 @@ def test_new_web_origin_restarts_browser_after_sync(rt, monkeypatch):
     assert rt.mod.sync_once() is True and len(restarts) == 1
 
 
+
+def test_slow_browser_is_not_restarted_again_for_the_same_origin(rt, monkeypatch):
+    """Raspberry Pi (24/11/2026): Firefox takes > SYNC_INTERVAL to request the page.
+
+    3.4.0-ab.4 restarted it on every sync because served_web_origins only
+    changes when the page is delivered: endless open/blank/close loop.
+    """
+    rt.mod.prepare_runtime()
+    monkeypatch.setattr(rt.mod, "browser_running", lambda: True)
+    monkeypatch.setattr(rt.mod, "stop_signage_chromium", lambda: None)
+    monkeypatch.setattr(rt.mod.time, "sleep", lambda seconds: None)
+    data = _web_state("http://192.0.2.10:8000/")
+    monkeypatch.setattr(rt.mod, "fetch_json", lambda url: data if not url.endswith("/cache-manifest") else {})
+    monkeypatch.setattr(rt.mod, "SERVER_BASE", "http://192.0.2.1:8000")
+    rt.mod.served_web_origins.clear()
+    rt.mod.browser_started_web_origins.clear()
+    for _ in range(5):                                  # page never requested meanwhile
+        assert rt.mod.sync_once() is True
+    assert rt.started == ["watchdog: nova origem web: http://192.0.2.10:8000"]
+    other = _web_state("http://192.0.2.20:8000/")      # a different site still reloads once
+    monkeypatch.setattr(rt.mod, "fetch_json", lambda url: other if not url.endswith("/cache-manifest") else {})
+    for _ in range(3):
+        assert rt.mod.sync_once() is True
+    assert rt.started[1:] == ["watchdog: nova origem web: http://192.0.2.20:8000"]
+
 def test_page_renders_web_items():
     page = (sup.RUNTIME_SRC / "player_local.html").read_text(encoding="utf-8")
     assert 'content.content_type === "web"' in page and "function renderWeb(" in page
