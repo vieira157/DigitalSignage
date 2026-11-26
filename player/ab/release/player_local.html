@@ -92,6 +92,13 @@
     const TELEMETRY_MS = 1000;
     const IMAGE_DEFAULT_SECONDS = 10;
     const WEB_FAILURE_ADVANCE_MS = 2000;
+    // Raspberry Pi (25/11/2026): Firefox needs time after "load" to lay out
+    // and paint a 1080p page. The page is painted underneath the current item
+    // for WEB_REVEAL_SETTLE_MS, then comes to the front; the previous item
+    // stays beneath it for WEB_PREVIOUS_HOLD_MS, so any not-yet-painted area
+    // shows the previous item instead of black.
+    const WEB_REVEAL_SETTLE_MS = 800;
+    const WEB_PREVIOUS_HOLD_MS = 1000;
 
     const DEBUG = new URLSearchParams(
         location.search
@@ -534,23 +541,44 @@
     // /web-probe confirmar que o site pode ser embutido; até lá, mostra a
     // imagem de fallback do conteúdo.
     function renderWeb(content, durationSec, token) {
-        // The page itself is the content. It loads hidden while the previous
-        // item stays on screen and takes the screen only when loaded (no black
-        // gap); the optional fallback image is shown only after a failure,
-        // never during normal playback.
+        // The page itself is the content. It loads and paints underneath the
+        // previous item (z-index -1, transparent container), comes to the front
+        // WEB_REVEAL_SETTLE_MS after "load", and the previous item is removed
+        // only WEB_PREVIOUS_HOLD_MS later (no black gap while Firefox paints).
+        // The optional fallback image is shown only after a failure, never
+        // during normal playback.
         const container = document.createElement("div");
         container.classList.add("media");
-        container.style.visibility = "hidden";
+        container.style.background = "transparent";
+        container.style.zIndex = "-1";
         stage.insertBefore(container, messageEl);
         let revealed = false;
+        let previousNode = null;
+        let holdTimer = null;
+        let settleTimer = null;
+        const releasePrevious = () => {
+            clearTimeout(holdTimer);
+            holdTimer = null;
+            const oldNode = previousNode;
+            previousNode = null;
+            if (oldNode) destroyNode(oldNode);
+            // Back to normal stacking so the next item can cover the page.
+            container.style.zIndex = "";
+        };
         const reveal = () => {
             if (revealed) return;
             revealed = true;
-            container.style.visibility = "visible";
+            clearTimeout(settleTimer);
+            container.style.zIndex = "1";
             const oldNode = currentNode;
             currentNode = container;
-            if (oldNode && oldNode !== container) destroyNode(oldNode);
+            previousNode = oldNode && oldNode !== container ? oldNode : null;
             hideMessage();
+            if (previousNode) {
+                holdTimer = setTimeout(releasePrevious, WEB_PREVIOUS_HOLD_MS);
+            } else {
+                releasePrevious();
+            }
         };
         scheduleNext(durationSec);
         const loadSeconds = Math.max(1, Math.min(60, Number(content.web_timeout) || 10));
@@ -558,7 +586,6 @@
         const frame = document.createElement("iframe");
         frame.className = "media";
         frame.style.border = "0";
-        frame.style.visibility = "hidden";
         frame.referrerPolicy = "no-referrer";
         frame.setAttribute("sandbox", "allow-scripts allow-same-origin");
         frame.setAttribute("allow", "autoplay 'none'; camera 'none'; microphone 'none'; geolocation 'none'");
@@ -571,6 +598,7 @@
             expired = true;
             clearTimeout(timeout);
             clearTimeout(probeTimeout);
+            clearTimeout(settleTimer);
             controller.abort();
             frame.remove();
             renderState = reason;
@@ -605,12 +633,17 @@
             if (event.violatedDirective.startsWith("frame-src")) failed("web_blocked");
         };
         frame.onload = () => {
-            if (!active()) return;
+            // A page that reloads itself fires "load" again: only the first
+            // one schedules the reveal.
+            if (!active() || revealed || settleTimer) return;
             clearTimeout(timeout);
-            frame.style.visibility = "visible";
-            reveal();
-            renderState = "web_display_started";
-            reportPlayback(true);
+            renderState = "web_painting";
+            settleTimer = setTimeout(() => {
+                if (!active()) return;
+                reveal();
+                renderState = "web_display_started";
+                reportPlayback(true);
+            }, WEB_REVEAL_SETTLE_MS);
         };
         frame.onerror = () => failed("web_error");
         document.addEventListener("securitypolicyviolation", blocked);
@@ -619,11 +652,14 @@
             controller.abort();
             clearTimeout(timeout);
             clearTimeout(probeTimeout);
+            clearTimeout(settleTimer);
             frame.onload = frame.onerror = null;
             document.removeEventListener("securitypolicyviolation", blocked);
             if (revealed) {
                 // On screen: stays until the next item is ready (swapNode
-                // destroys it), so the change is never a black gap.
+                // destroys it), so the change is never a black gap. The page
+                // already covers the held previous item, which can go now.
+                releasePrevious();
                 return;
             }
             frame.remove();

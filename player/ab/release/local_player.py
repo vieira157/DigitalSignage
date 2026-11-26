@@ -29,7 +29,7 @@ from pathlib import Path
 # sem atualização pelo usuário (o updater root trata update_player/reboot).
 # ============================================================
 
-PLAYER_VERSION = "3.4.0-ab.5"
+PLAYER_VERSION = "3.4.0-ab.6"
 
 # Capacidades declaradas ao servidor (heartbeat, /health e manifest do pacote,
 # gravado pelo builder a partir desta constante). O servidor decide por

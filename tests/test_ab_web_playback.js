@@ -79,8 +79,10 @@ const delays = t => [...t.values()].map(x => x.delay).sort((a, b) => a - b);
     assert.ok(frame, 'iframe criado para a URL');
     assert.equal(p.imgs().length, 0, 'sem contingência durante o carregamento');
     frame.onload();
+    assert.equal(p.context.lab.status(), 'web_painting', 'página pintando antes de aparecer');
+    p.fire(800);
     assert.equal(p.context.lab.status(), 'web_display_started');
-    assert.equal(frame.style.visibility, 'visible');
+    assert.equal(frame.parent.style.zIndex, '', 'sem item anterior: empilhamento normal');
     assert.equal(p.imgs().length, 0, 'sem contingência durante a reprodução normal');
     assert.deepEqual(delays(p.timers), [4000], 'somente a duração do item permanece agendada');
     p.fire(4000); await flush();                       // duração da URL -> imagem
@@ -155,7 +157,9 @@ const delays = t => [...t.values()].map(x => x.delay).sort((a, b) => a - b);
     assert.ok(p.frames()[0], 'nova tentativa ao fim da duração');
     assert.equal(p.message.style.display, 'flex', 'mensagem segue na tela enquanto a nova tentativa carrega');
     p.frames()[0].onload();
-    assert.equal(p.message.style.display, 'none', 'mensagem some quando a página carrega');
+    assert.equal(p.message.style.display, 'flex', 'mensagem segue enquanto a página pinta');
+    p.fire(800);
+    assert.equal(p.message.style.display, 'none', 'mensagem some quando a página aparece');
   }
 
   // 7. Optional fallback (existing playlists): never shown before or during normal playback,
@@ -164,18 +168,21 @@ const delays = t => [...t.values()].map(x => x.delay).sort((a, b) => a - b);
     const p = boot();
     p.context.lab.set({playlist: [web({url: '/media/fallback.png'}), image]}); await flush();
     assert.equal(p.imgs().length, 0, 'contingência não aparece durante o carregamento');
-    p.frames()[0].onload();
+    p.frames()[0].onload(); p.fire(800);
     assert.equal(p.imgs().length, 0, 'contingência não aparece durante a reprodução');
     p.fire(4000); await flush();
     p.context.lab.set({playlist: [web({url: '/media/fallback.png'}), image]}); await flush();
     p.fire(1000);
     assert.equal(p.context.lab.status(), 'web_timeout');
-    assert.equal(p.imgs().length, 1, 'contingência exibida somente após a falha');
+    assert.equal(p.imgs().length, 2, 'contingência exibida após a falha, item anterior ainda atrás');
+    p.fire(1000);                                      // item anterior liberado
+    assert.equal(p.imgs().length, 1, 'somente a contingência');
     assert.deepEqual(delays(p.timers), [4000], 'com contingência, a duração configurada é mantida');
   }
 
-  // 8. No black gap (Raspberry Pi, 24/11/2026): the previous item stays on screen while the
-  //    page loads hidden, and leaves only when the page is shown; it never stays behind it.
+  // 8. No black gap (Raspberry Pi, 24-25/11/2026): the page loads and paints underneath the
+  //    previous item, comes to the front 800 ms after "load", and the previous item stays
+  //    beneath it for 1 s more (unpainted areas show it, not black); then it is released.
   {
     const p = boot();
     p.context.lab.set({playlist: [image, web()]}); await flush();
@@ -184,18 +191,53 @@ const delays = t => [...t.values()].map(x => x.delay).sort((a, b) => a - b);
     assert.equal(p.context.lab.index(), 1);
     const frame = p.frames()[0];
     assert.ok(frame, 'iframe da URL criado');
+    assert.equal(frame.style.visibility, undefined, 'iframe nunca oculto: o Firefox pinta durante a carga');
+    assert.equal(frame.parent.style.zIndex, '-1', 'página carrega atrás do item atual');
+    assert.equal(frame.parent.style.background, 'transparent', 'área não pintada mostra o item anterior');
     assert.equal(p.imgs().length, 1, 'imagem anterior segue na tela enquanto a página carrega');
-    assert.equal(frame.parent.style.visibility, 'hidden', 'página carrega oculta');
     frame.onload();
-    assert.equal(frame.parent.style.visibility, 'visible');
-    assert.equal(p.imgs().length, 0, 'imagem anterior removida quando a página aparece');
+    assert.equal(frame.parent.style.zIndex, '-1', 'carregada, mas ainda pintando atrás');
+    assert.equal(p.imgs().length, 1);
+    p.fire(800);                                       // página vem para a frente
+    assert.equal(frame.parent.style.zIndex, '1');
+    assert.equal(p.imgs().length, 1, 'item anterior mantido atrás da página');
+    assert.equal(p.context.lab.status(), 'web_display_started');
+    p.fire(1000);                                      // item anterior liberado
+    assert.equal(p.imgs().length, 0, 'imagem anterior removida depois da página pintada');
+    assert.equal(frame.parent.style.zIndex, '', 'empilhamento normal para o próximo item');
+  }
+
+  // 8e. Page reloading itself, playlist change while painting, next item during the hold.
+  {
+    const p = boot();
+    p.context.lab.set({playlist: [image, web(), image]}); await flush();
+    p.fire(5000); await flush();                       // imagem -> URL
+    p.frames()[0].onload(); p.frames()[0].onload();    // página que recarrega sozinha
+    assert.equal([...p.timers.values()].filter(t => t.delay === 800).length, 1, 'um só agendamento de exibição');
+    p.context.lab.set({playlist: [image]}); await flush();   // troca de playlist durante a pintura
+    assert.equal(p.frames().length, 0, 'página descartada');
+    assert.equal([...p.timers.values()].some(t => t.delay === 800), false, 'exibição cancelada');
+    assert.equal(p.imgs().length, 1, 'nunca tela vazia');
+  }
+  {
+    const p = boot();
+    p.context.lab.set({playlist: [image, {...web(), duration_sec: 1}, image]}); await flush();
+    p.fire(5000); await flush();                       // imagem -> URL (duração 1 s)
+    p.frames()[0].onload(); p.fire(800);
+    assert.equal(p.imgs().length, 1, 'imagem anterior mantida atrás da página');
+    const hold = [...p.timers.entries()].find(([, t]) => t.delay === 1000 && t.fn.name === 'releasePrevious');
+    assert.ok(hold, 'liberação do item anterior agendada');
+    p.timers.delete(hold[0]);                          // a duração termina antes da liberação
+    p.fire(1000); await flush();                       // URL -> imagem
+    assert.equal(p.frames().length, 0, 'página sai quando a imagem entra');
+    assert.equal(p.imgs().length, 1, 'item mantido foi liberado; só a imagem nova');
   }
 
   // 8b. Page -> image and page -> video: the page stays until the next item is ready.
   {
     const p = boot();
     p.context.lab.set({playlist: [web(), video, web(), image]}); await flush();
-    p.frames()[0].onload();
+    p.frames()[0].onload(); p.fire(800);
     p.fire(4000); await flush();                       // URL -> vídeo
     assert.equal(p.frames().length, 1, 'página segue na tela até o vídeo ter dados');
     p.lastVideo().dispatch('loadeddata'); await flush();
@@ -204,7 +246,11 @@ const delays = t => [...t.values()].map(x => x.delay).sort((a, b) => a - b);
     p.lastVideo().dispatch('ended'); await flush();    // vídeo -> URL
     assert.equal(p.stage.querySelectorAll('video').length, 1, 'último quadro do vídeo segue enquanto a página carrega');
     p.frames()[0].onload();
-    assert.equal(p.stage.querySelectorAll('video').length, 0, 'vídeo sai quando a página aparece');
+    assert.equal(p.stage.querySelectorAll('video').length, 1, 'vídeo segue enquanto a página pinta');
+    p.fire(800);
+    assert.equal(p.stage.querySelectorAll('video').length, 1, 'vídeo mantido atrás da página');
+    p.fire(1000);
+    assert.equal(p.stage.querySelectorAll('video').length, 0, 'vídeo liberado depois da página pintada');
     p.fire(4000); await flush();                       // URL -> imagem (carregada e decodificada)
     assert.equal(p.frames().length, 0); assert.equal(p.imgs().length, 1);
     assert.equal(p.listeners.has('securitypolicyviolation'), false, 'listener da página removido');
@@ -269,10 +315,10 @@ const delays = t => [...t.values()].map(x => x.delay).sort((a, b) => a - b);
     p.probe.mode = 'accessible';
     p.fire(5000); await flush();                       // imagem -> URL de novo
     assert.equal(p.context.lab.index(), 0);
-    p.frames()[0].onload();
+    p.frames()[0].onload(); p.fire(800); p.fire(1000);
     assert.equal(p.context.lab.status(), 'web_display_started');
     assert.equal(p.imgs().length, 0);
   }
 
-  console.log('PASS A/B web playback: no fallback during playback, duration advance, timeout/unavailable/blocked/error, single item, optional fallback, mixed web/image/video, no black gap between items, playlist change cleanup, retry recovery');
+  console.log('PASS A/B web playback: no fallback during playback, duration advance, timeout/unavailable/blocked/error, single item, optional fallback, mixed web/image/video, no black gap between items (page painted underneath, previous item held), playlist change cleanup, retry recovery');
 })().catch(error => { console.error(error); process.exitCode = 1; });

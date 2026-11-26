@@ -34,7 +34,7 @@ Digital Signage — instalador do Player A/B
 
 Uso (root):
   install_player.sh --server https://servidor --tv-id TV01 --player-user pi \
-      --package player-3.4.0-ab.5.zip --signature player-3.4.0-ab.5.zip.sig \
+      --package player-3.4.0-ab.6.zip --signature player-3.4.0-ab.6.zip.sig \
       --release-public-key release-public.pem --release-key-fingerprint <sha256>
 
 Credencial do dispositivo (uma das opções):
