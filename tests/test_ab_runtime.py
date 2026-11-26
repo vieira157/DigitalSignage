@@ -23,7 +23,7 @@ from player.ab import engine as ab
 from player.ab import package as abpkg
 import ab_support as sup
 
-A, B = sup.RUNTIME_VERSION, "3.4.0-ab.40"  # B: synthetic later version
+A, B = sup.RUNTIME_VERSION, "3.4.1"  # B: synthetic later version
 _counter = itertools.count()
 _audit = {"active": False, "paths": []}
 

@@ -128,7 +128,7 @@ async def sensitive_transport(request: Request, call_next):
         return JSONResponse({"detail":"TRANSPORT_TLS: HTTPS obrigatório; HTTP somente com DS_TRANSPORT=http ou LAB explícito"},403)
     return await call_next(request)
 APP_TIMEZONE = ZoneInfo("America/Sao_Paulo")
-APP_VERSION = "2.5.0-rc.1"
+APP_VERSION = "2.5.0"
 OFFICIAL_PLAYER_VERSION = "3.2.2-stable"
 MIN_PASSWORD_LENGTH = 12
 LOGIN_WINDOW_SECONDS = 15 * 60

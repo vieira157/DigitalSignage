@@ -1,11 +1,12 @@
 """Version consistency for the homologation candidate (decision 18/11/2026).
 
-Player 3.4.0-ab.6 / server 2.5.0-rc.1 (ab.5: Raspberry Pi fixes of
+Player 3.4.0 / server 2.5.0, final production release (26/11/2026),
+same code as the homologated 3.4.0-ab.6 (ab.5: Raspberry Pi fixes of
 24/11/2026, browser restart loop and black gap between items; ab.6: black gap
 before a web page, 25/11/2026). Checks code, build output and health
 reports agree, that the candidate declares web_direct, and that the planned
-sequence ab.2 -> ab.3 (rollback) -> ab.4 -> ab.5 -> ab.6 (real updates) is
-consistent with the A/B downgrade policy (after ab.6 is committed, ab.5 is refused).
+sequence ab.2 -> ab.3 (rollback) -> ab.4 -> ab.5 -> ab.6 (real updates) -> 3.4.0
+is consistent with the A/B downgrade policy (the final orders above every candidate).
 """
 from pathlib import Path
 
@@ -18,9 +19,9 @@ import ab_support as sup
 from test_security_hardening import ds  # noqa: F401  (fixture re-export)
 
 ROOT = Path(__file__).resolve().parents[1]
-PLAYER = "3.4.0-ab.6"
-SERVER = "2.5.0-rc.1"
-USED_PLAYER_NUMBERS = ("3.4.0-ab.1", "3.4.0-ab.2", "3.4.0-ab.3", "3.4.0-ab.4", "3.4.0-ab.5")   # pilot packages already signed
+PLAYER = "3.4.0"
+SERVER = "2.5.0"
+USED_PLAYER_NUMBERS = ("3.4.0-ab.1", "3.4.0-ab.2", "3.4.0-ab.3", "3.4.0-ab.4", "3.4.0-ab.5", "3.4.0-ab.6")   # pilot packages already signed
 
 
 def test_runtime_and_support_declare_candidate_version():
@@ -48,7 +49,8 @@ def test_server_reports_candidate_version(ds):
 
 def test_homologation_sequence_respects_downgrade_policy():
     key = ab.version_key
-    assert key("3.4.0-ab.2") < key("3.4.0-ab.3") < key("3.4.0-ab.4") < key("3.4.0-ab.5") < key(PLAYER)
+    assert key("3.4.0-ab.2") < key("3.4.0-ab.3") < key("3.4.0-ab.4") < key("3.4.0-ab.5") < key("3.4.0-ab.6") < key(PLAYER)
     # min_version rises to the committed release; anything below is refused.
-    assert key("3.4.0-ab.5") < key(PLAYER), "após confirmar ab.6, a ab.5 fica abaixo da versão mínima"
-    assert key(PLAYER) < key("3.4.0"), "a versão final de produção ordena acima das candidatas"
+    assert key("3.4.0-ab.6") < key(PLAYER), "a versão final de produção ordena acima de todas as candidatas"
+    # The production channel accepts only a final version (no pre-release suffix).
+    assert "-" not in PLAYER and "-" not in SERVER

@@ -60,7 +60,7 @@ def test_kit_from_exact_commit_signed_and_verifiable(repo, tmp_path, rsa_test_ke
     openssl = shutil.which("openssl") or str(Path(openssl_dir) / "openssl")
     first = build(repo, tmp_path / "k1", "--public-key", public)
     assert first.returncode == 0, first.stderr
-    package = tmp_path / "k1/pacotes/digital-signage-player-3.4.0-ab.6.zip"
+    package = tmp_path / "k1/pacotes/digital-signage-player-3.4.0.zip"
     signature = tmp_path / "pkg.sig"
     run(openssl, "dgst", "-sha256", "-sign", private, "-out", signature, package)
     signed = build(repo, tmp_path / "k2", "--public-key", public, "--signature", signature)
@@ -69,7 +69,7 @@ def test_kit_from_exact_commit_signed_and_verifiable(repo, tmp_path, rsa_test_ke
     kit = json.loads((kit_dir / "KIT.json").read_text(encoding="utf-8"))
     commit = run(GIT, "-C", repo, "rev-parse", "HEAD").stdout.strip()
     assert kit["commit"] == commit and kit["branch"] == "kit-test" and kit["dirty"] is False and kit["signed"] is True
-    assert (kit["server_version"], kit["player_version"], kit["player_capabilities"]) == ("2.5.0-rc.1", "3.4.0-ab.6", ["web_direct"])
+    assert (kit["server_version"], kit["player_version"], kit["player_capabilities"]) == ("2.5.0", "3.4.0", ["web_direct"])
     # Deterministic package: the signature made for the first build verifies the second.
     assert (kit_dir / "pacotes" / package.name).read_bytes() == package.read_bytes()
     # LF checksums covering every file.
@@ -95,8 +95,8 @@ def test_kit_from_exact_commit_signed_and_verifiable(repo, tmp_path, rsa_test_ke
     import tarfile
     with tarfile.open(kit_dir / kit["source_tree"]) as archive:
         names = archive.getnames()
-    assert "digital-signage-2.5.0-rc.1/bootstrap/install_player.sh" in names
-    assert "digital-signage-2.5.0-rc.1/player/ab/engine.py" in names
+    assert "digital-signage-2.5.0/bootstrap/install_player.sh" in names
+    assert "digital-signage-2.5.0/player/ab/engine.py" in names
 
 
 def test_kit_refusals(repo, tmp_path, rsa_test_key):
@@ -178,7 +178,7 @@ def test_kit_keeps_linux_line_endings_under_autocrlf(repo, tmp_path):
         if line:
             meta, path = line.split(b"\t", 1)
             tree[path.decode()] = meta.split()[0].decode()
-    prefix = "digital-signage-2.5.0-rc.1/"
+    prefix = "digital-signage-2.5.0/"
     files = {}
     with tarfile.open(kit_dir / kit["source_tree"]) as archive:
         for member in archive.getmembers():
@@ -208,18 +208,18 @@ def test_kit_keeps_linux_line_endings_under_autocrlf(repo, tmp_path):
     assert png.startswith(b"\x89PNG\r\n\x1a\n") and png == blob(repo, "static/images/arvedi-logo.png")
     # Kit text and guide are the committed bytes; checksums cover everything.
     assert (kit_dir / "LEIA-ME.md").read_bytes() == blob(repo, "docs/deploy/INSTALACAO_DO_ZERO.md")
-    for name in ("SHA256SUMS", "KIT.json", "pacotes/digital-signage-player-3.4.0-ab.6.zip.sha256"):
+    for name in ("SHA256SUMS", "KIT.json", "pacotes/digital-signage-player-3.4.0.zip.sha256"):
         assert b"\r" not in (kit_dir / name).read_bytes(), name
     for line in (kit_dir / "SHA256SUMS").read_text(encoding="utf-8").splitlines():
         digest, name = line.split("  ", 1)
         assert hashlib.sha256((kit_dir / name).read_bytes()).hexdigest() == digest, name
     assert kit["commit"] == run(GIT, "-C", repo, "rev-parse", "HEAD").stdout.strip() and kit["dirty"] is False
-    assert (kit["player_version"], kit["player_capabilities"], kit["signed"]) == ("3.4.0-ab.6", ["web_direct"], False)
+    assert (kit["player_version"], kit["player_capabilities"], kit["signed"]) == ("3.4.0", ["web_direct"], False)
     # Player package: verified extraction, committed runtime bytes, metadata.
     from player.ab import package as abpkg
     package = kit_dir / kit["package"]["file"]
     assert hashlib.sha256(package.read_bytes()).hexdigest() == kit["package"]["sha256"]
-    manifest = abpkg.safe_extract(package, tmp_path / "x", "3.4.0-ab.6")
+    manifest = abpkg.safe_extract(package, tmp_path / "x", "3.4.0")
     assert manifest["capabilities"] == ["web_direct"] and manifest["package_format"] == "ab-1"
     assert set(manifest["target"]["architectures"]) == {"aarch64", "armv7l", "x86_64"}
     for name in ("local_player.py", "player_local.html"):
