@@ -98,6 +98,11 @@ def stage_source(tmp_path):
 
 
 def _install(tmp_path, *, env=None, popen=False, **override):
+    # --test-root installs for the current user as Player user; the installer
+    # (correctly) refuses root as Player user, so as UID 0 (the server update
+    # runs the suite as root) these installer runs are not applicable.
+    if getattr(os, "geteuid", lambda: 1)() == 0 and "--player-user" not in override:
+        pytest.skip("--test-root usa o usuário atual como usuário do Player; o instalador recusa root (correto)")
     keys = sup.Keys(tmp_path / "keys")
     package, _ = sup.build(tmp_path / "pkg", sup.RUNTIME_VERSION)
     signature = keys.sign(package)

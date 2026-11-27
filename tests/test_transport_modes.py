@@ -195,13 +195,14 @@ def test_uploads_and_admin_operations_over_http(internal, monkeypatch):
         # Real rule: without ffprobe a video is refused (the server preflight requires it).
         refused = client.post("/admin/upload", data={"name": "video"}, files={"file": ("b.mp4", MP4, "video/mp4")}, headers=accept)
         assert refused.status_code == 400 and "ffprobe" in refused.json()["detail"]
-        # Simulate only ffprobe's verdict for an H.264 stream; transport/storage paths stay real.
-        def h264(path, content_type):
-            result = real_probe(path, "image")
-            result.update(codec="h264", width=1280, height=720, pix_fmt="yuv420p",
-                          validation_status="ok", validation_message="Arquivo validado.")
-            return result
-        monkeypatch.setattr(internal, "probe_media_metadata", h264)
+    # MP4 is only a synthetic header (a real ffprobe rejects it): simulate only
+    # ffprobe's verdict for an H.264 stream; transport/storage paths stay real.
+    def h264(path, content_type):
+        result = real_probe(path, "image")
+        result.update(codec="h264", width=1280, height=720, pix_fmt="yuv420p",
+                      validation_status="ok", validation_message="Arquivo validado.")
+        return result
+    monkeypatch.setattr(internal, "probe_media_metadata", h264)
     video = client.post("/admin/upload", data={"name": "video"}, files={"file": ("b.mp4", MP4, "video/mp4")}, headers=accept)
     assert image.status_code == 200 and image.json()["content_type"] == "image"
     assert video.status_code == 200 and video.json()["content_type"] == "video"

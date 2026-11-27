@@ -85,6 +85,7 @@ def preflight(tmp_path, monkeypatch):
             failures = str(exc)
         return failures
 
+    execute.ops = ops
     return execute
 
 
@@ -115,7 +116,11 @@ def test_preflight_only_warns_when_key_not_installed_yet(preflight, tmp_path, ca
     assert "chave de releases" not in failures and "FALHA: chave de releases" not in out
 
 
-def test_preflight_uses_default_path_without_variable(preflight, capsys):
+def test_preflight_uses_default_path_without_variable(preflight, tmp_path, monkeypatch, capsys):
+    # The real default may exist on the host running the suite (a configured
+    # server): point it at an absent path so the result never depends on the host.
+    default = tmp_path / "etc/digital-signage-trust/player-release-public.pem"
+    monkeypatch.setattr(preflight.ops, "DEFAULT_RELEASE_TRUST_KEY", default)
     preflight(None)
     out = capsys.readouterr().out
-    assert "digital-signage-trust" in out          # default reported (absent on this host)
+    assert f"AVISO: chave de releases ausente ({default})" in out    # default path used and reported
