@@ -27,10 +27,18 @@ V = sup.RUNTIME_VERSION
 
 @pytest.fixture
 def base():
+    # The updater runs under its systemd units with UMask=0022 (asserted in
+    # test_ab_install.py). The server update tool runs this suite with umask
+    # 077, which would make the engine's new directories unreadable by the
+    # Player user; reproduce the units' umask instead of inheriting the caller's.
+    previous = os.umask(0o022)
     path = Path(tempfile.mkdtemp(prefix="ds-ab-root-", dir="/tmp"))
     os.chmod(path, 0o755)
-    yield path
-    ab._force_rmtree(path)
+    try:
+        yield path
+    finally:
+        os.umask(previous)
+        ab._force_rmtree(path)
 
 
 def _installed(base):

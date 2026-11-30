@@ -67,6 +67,13 @@ def test_system_units_order_and_privilege():
             assert "sudo" not in text and "/home/" not in text, path
 
 
+def test_updater_units_fix_umask_so_releases_stay_readable_by_the_player():
+    # The engine creates releases/ without an explicit mode; the units' UMask
+    # keeps it traversable by the Player user whatever the caller's umask is.
+    for name in ("system/ds-updater.service", "system/ds-updater-boot.service"):
+        assert values(unit(name)["Service"], "UMask") == ["0022"], name
+
+
 def test_installer_has_no_sudoers_or_tofu():
     text = INSTALLER.read_text(encoding="utf-8")
     assert "sudoers" not in text.replace("Não cria linha em sudoers", "")
