@@ -19,13 +19,20 @@ import threading
 import time
 import uuid
 from pathlib import Path
-from urllib.parse import urlencode
+from html import escape as html_escape
+from urllib.parse import parse_qsl, urlencode, urlsplit
 from player.web_content import validate_url
 from deploy.lab_transport import transport_policy, device_base
 from stability_monitor import init_schema as stability_init_schema, ingest as stability_ingest, summarize as stability_summarize, window as stability_window
 
 from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
-from fastapi.responses import FileResponse, HTMLResponse, RedirectResponse, Response, JSONResponse
+from fastapi.responses import FileResponse, HTMLResponse, PlainTextResponse, RedirectResponse, Response, JSONResponse
+from fastapi.exceptions import RequestValidationError
+from fastapi.exception_handlers import (
+    http_exception_handler as default_http_exception_handler,
+    request_validation_exception_handler as default_validation_exception_handler,
+)
+from starlette.exceptions import HTTPException as StarletteHTTPException
 from fastapi.templating import Jinja2Templates
 from fastapi.staticfiles import StaticFiles
 
@@ -159,6 +166,102 @@ def health():
         status_code=200 if ready else 503,
         headers={"Cache-Control": "no-store"},
     )
+
+
+@app.get("/", include_in_schema=False)
+def root():
+    # The panel lives at /admin; the session middleware sends anonymous users to /login.
+    return RedirectResponse("/admin", status_code=303)
+
+
+# =========================================================
+# ERROS EM NAVEGAÇÃO DO PAINEL
+# =========================================================
+# A plain form submit or link that fails would otherwise replace the page with
+# raw JSON ({"detail": ...}). For browser navigations only, show the message as a
+# toast on the page the user came from. API calls, fetch() requests and players
+# keep the JSON contract unchanged.
+
+def is_browser_navigation(request: Request) -> bool:
+    path = request.url.path
+    if path.startswith(("/api/", "/media/", "/static/", "/bootstrap/", "/releases/files/")) or path == "/health":
+        return False
+    if request.headers.get("x-csrf-token") or request.headers.get("x-requested-with"):
+        return False
+    mode = request.headers.get("sec-fetch-mode")
+    if mode:
+        return mode == "navigate"
+    # Browsers omit Sec-Fetch-* on plain HTTP; fetch() defaults to Accept: */*.
+    return "text/html" in request.headers.get("accept", "")
+
+
+def navigation_error_message(detail) -> str:
+    generic = {"Not Found": "Página não encontrada.", "Method Not Allowed": "Operação não permitida nesta página.",
+               "Forbidden": "Acesso negado.", "Unauthorized": "Login obrigatório."}
+    if isinstance(detail, str) and detail.strip():
+        message = generic.get(detail.strip(), detail.strip())
+    elif isinstance(detail, list):
+        fields = []
+        for item in detail:
+            loc = item.get("loc") if isinstance(item, dict) else None
+            if loc:
+                fields.append(str(loc[-1]))
+        message = "Dados inválidos no formulário" + (f": {', '.join(dict.fromkeys(fields))}." if fields else ".")
+    elif isinstance(detail, dict) and detail.get("message"):
+        message = str(detail["message"])
+    else:
+        message = "Não foi possível concluir a operação."
+    return message[:400]
+
+
+def navigation_error_response(request: Request, status_code: int, message: str):
+    referer = request.headers.get("referer", "")
+    back = None
+    if referer:
+        parsed = urlsplit(referer)
+        if parsed.netloc == request.url.netloc and parsed.path.startswith("/") and not parsed.path.startswith("//"):
+            query = [(k, v) for k, v in parse_qsl(parsed.query, keep_blank_values=True) if k not in {"message", "kind"}]
+            same_page = parsed.path == request.url.path and request.method == "GET"
+            if not same_page and parsed.path not in {"/login", "/logout"}:
+                back = parsed.path + "?" + urlencode(query + [("message", message), ("kind", "error")])
+    if back is None and request.method == "GET" and request.url.path != "/admin" and status_code == 404:
+        back = "/admin?" + urlencode({"message": message, "kind": "error"})
+    if back is not None:
+        return RedirectResponse(back, status_code=303)
+    safe = html_escape(message)
+    page = (
+        "<!doctype html><html lang='pt-BR'><head><meta charset='utf-8'>"
+        "<meta name='viewport' content='width=device-width,initial-scale=1'><title>Erro</title>"
+        "<style>body{font-family:system-ui,sans-serif;background:#f4f6f9;color:#1f2933;margin:0;padding:48px 16px}"
+        "main{max-width:560px;margin:auto;background:#fff;border-radius:12px;padding:24px;box-shadow:0 2px 12px #0001}"
+        "h1{font-size:20px;margin:0 0 12px}a{color:#0b5cad}</style></head><body><main>"
+        f"<h1>Não foi possível concluir a operação</h1><p>{safe}</p>"
+        "<p><a href='javascript:history.back()'>Voltar</a> · <a href='/admin'>Ir para o painel</a></p>"
+        "</main></body></html>"
+    )
+    return HTMLResponse(page, status_code=status_code)
+
+
+@app.exception_handler(StarletteHTTPException)
+async def http_error_handler(request: Request, exc: StarletteHTTPException):
+    if is_browser_navigation(request) and exc.status_code >= 400:
+        return navigation_error_response(request, exc.status_code, navigation_error_message(exc.detail))
+    return await default_http_exception_handler(request, exc)
+
+
+@app.exception_handler(RequestValidationError)
+async def validation_error_handler(request: Request, exc: RequestValidationError):
+    if is_browser_navigation(request):
+        return navigation_error_response(request, 422, navigation_error_message(exc.errors()))
+    return await default_validation_exception_handler(request, exc)
+
+
+@app.exception_handler(Exception)
+async def unexpected_error_handler(request: Request, exc: Exception):
+    if is_browser_navigation(request):
+        return navigation_error_response(
+            request, 500, "Erro interno no servidor. A operação não foi concluída; verifique os logs do serviço.")
+    return PlainTextResponse("Internal Server Error", status_code=500)
 
 # =========================================================
 # BANCO DE DADOS
@@ -1533,6 +1636,9 @@ async def security_middleware(request: Request, call_next):
         if raw_length:
             try:
                 if int(raw_length) > MAX_REQUEST_BYTES:
+                    if is_browser_navigation(request):
+                        return navigation_error_response(
+                            request, 413, "Arquivo excede o limite de upload configurado.")
                     return JSONResponse(
                         {"detail": "Requisição de upload excede o limite configurado."},
                         status_code=413,
@@ -1587,6 +1693,9 @@ async def security_middleware(request: Request, call_next):
                         {"detail": "Token CSRF ausente ou inválido."},
                         status_code=403,
                     )
+                if is_browser_navigation(request):
+                    return navigation_error_response(
+                        request, 403, "A página expirou (token de segurança inválido). Recarregue e tente de novo.")
                 return Response(
                     "Token CSRF ausente ou inválido.",
                     status_code=403,
@@ -1597,6 +1706,8 @@ async def security_middleware(request: Request, call_next):
             if user["role"] != "admin":
                 if path.startswith("/api/"):
                     return JSONResponse({"detail": "Acesso exclusivo do administrador."}, status_code=403)
+                if is_browser_navigation(request):
+                    return navigation_error_response(request, 403, "Acesso exclusivo do administrador.")
                 return Response("Acesso exclusivo do administrador.", status_code=403)
     else:
         current_user_from_request(request)
